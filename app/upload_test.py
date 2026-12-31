@@ -1,5 +1,6 @@
 """Night Uploader upload test: sign in once, upload one short clip as unlisted, check it and show the link."""
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -35,10 +36,34 @@ class Worker(QThread):
 
     def __init__(self, job, parent):
         super().__init__(parent)
-        self.job, self.stopped = job, False
+        self.job, self.stopped, self.why, self.final, self.asking = job, False, "", False, False
+        self.turn = threading.Condition()
 
     def cancelled(self):
         return self.stopped
+
+    def stop(self, why="cancel", force=False):
+        """Stop as soon as possible. False if it's past the point where it can be, unless forced."""
+        with self.turn:
+            if self.final and not force:
+                return False
+            self.why = self.why or why
+            self.stopped = True
+        return True
+
+    def ask(self, asking):
+        """While the user is deciding whether to cancel, the job may not pass commit()."""
+        with self.turn:
+            self.asking = asking
+            self.turn.notify_all()
+
+    def commit(self):
+        """Called by the job: from here on it can't be paused or cancelled."""
+        with self.turn:
+            self.turn.wait_for(lambda: not self.asking)
+            if self.stopped:
+                raise youtube.Cancelled
+            self.final = True
 
     def run(self):
         try:
@@ -167,15 +192,23 @@ class UploadWindow(QWidget):
 
     def main_clicked(self):
         if self.worker:
-            self.worker.stopped = True
+            self.worker.stop()
             self.status.setText("Cancelling…")
             return
         path, title = self.path, youtube.clean_title(self.title.text())
         channel_id = self.settings.value("channel_id", "") or ""  # the one confirmed in the main app, if any
 
         def job(worker):
-            video = youtube.upload(path, title, channel_id=channel_id, progress=worker.progress.emit, cancelled=worker.cancelled,
-                                   waiting=lambda s: worker.note.emit(f"Connection problem. Trying again in {s:.0f} s…"))
+            try:
+                video = youtube.upload(
+                    path, title, channel_id=channel_id, progress=worker.progress.emit, cancelled=worker.cancelled,
+                    waiting=lambda s: worker.note.emit(f"Connection problem. Trying again in {s:.0f} s…"))
+                worker.commit()
+            except youtube.Cancelled:
+                if worker.why == "cancel":  # not when the window is just being closed
+                    youtube.discard(path)
+                raise
+            youtube.finished(path)
             worker.note.emit("Uploaded. Checking it with YouTube…")
             status = None
             try:
@@ -225,9 +258,10 @@ class UploadWindow(QWidget):
 
     def closeEvent(self, e):
         if self.worker:
-            self.worker.stopped = True
+            self.worker.stop("close", force=True)
             self.worker.done.disconnect()
-            self.worker.wait(5000)
+            self.hide()
+            self.worker.wait(60000)  # out of sight; usually well under a second
         win.keep_awake(False)
         e.accept()
 

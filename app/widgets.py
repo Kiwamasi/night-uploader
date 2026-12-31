@@ -316,7 +316,7 @@ class DropArea(QFrame):
         picture = QLabel(alignment=Qt.AlignCenter)
         picture.setPixmap(theme.icon("upload", theme.DIM, 48).pixmap(48, 48))
         self.text = label("Drag and drop a video to upload", "h2")
-        hint = label("It uploads as unlisted. Your file is only read, never moved or changed.", "dim")
+        hint = label("It uploads as unlisted. Videos from your Queue folder move to Done afterwards; others stay where they are.", "dim")
         box = QVBoxLayout(self)
         box.setSpacing(10)
         box.addStretch()

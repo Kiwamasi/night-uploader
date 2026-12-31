@@ -9,15 +9,19 @@ import http.server
 import json
 import mimetypes
 import secrets
+import select
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import win
+
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN = ROOT / "token.json"             # these two are private; .gitignore covers them
-SESSION = ROOT / "upload_session.json"  # an unfinished upload, so it can carry on later
+SESSIONS = ROOT / "upload_sessions.json"  # unfinished uploads by file, so they can carry on later
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -26,8 +30,11 @@ UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
 SCOPE = "https://www.googleapis.com/auth/youtube"  # uploads and playlists
 
 SIGN_IN_WAIT = 300   # seconds to finish signing in
-MAX_FAILS = 8        # failures in a row, with nothing uploaded in between, before giving up
+MAX_FAILS = 8        # give up after more failures than this in a row, with nothing uploaded in between,
+GIVE_UP = 30 * 60    # and at least this many seconds of them
+SAVE_EVERY = 15      # seconds between notes of how far an upload is
 BLOCK = 64 * 1024
+STUCK = 120          # seconds without the network taking or giving anything before a connection counts as lost
 
 HINTS = {
     "accessNotConfigured": "YouTube Data API v3 isn't enabled for the Google Cloud project "
@@ -38,6 +45,11 @@ HINTS = {
 }
 
 
+TEMPORARY = ("backendError", "internalError", "rateLimitExceeded", "userRateLimitExceeded")
+LIMITS = ("uploadLimitExceeded", "quotaExceeded", "dailyLimitExceeded")
+ABOUT_THE_FILE = ("invalidTitle", "invalidDescription", "invalidFilename", "invalidVideoMetadata")
+
+
 class YouTubeError(Exception):
     """A problem, worded for the user."""
 
@@ -46,14 +58,36 @@ class SignInNeeded(YouTubeError):
     pass
 
 
+class Temporary(YouTubeError):
+    """Worth trying again later: no connection, or Google is having trouble."""
+
+
+class LimitReached(YouTubeError):
+    """Nothing more can be uploaded today."""
+
+
+class FileProblem(YouTubeError):
+    """Something about this one file; others may be fine."""
+
+
 class Cancelled(Exception):
     pass
+
+
+_token_lock, _sessions_lock = threading.Lock(), threading.RLock()
 
 
 def _write_private(path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data), encoding="utf-8")
-    tmp.replace(path)
+    for attempt in range(5):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:  # something may have the file open for a moment
+            if attempt == 4:
+                raise
+            time.sleep(0.1)
 
 
 def _read(path):
@@ -64,14 +98,17 @@ def _read(path):
 
 
 def _error(status, body):
-    """-> YouTubeError for a failed reply"""
+    """-> the right YouTubeError for a failed reply"""
+    reason = ""
     try:
         error = json.loads(body)["error"]
         reason = (error.get("errors") or [{}])[0].get("reason", "")
         message = HINTS.get(reason) or f"{error.get('message', '')} ({reason or status})"
     except (ValueError, KeyError, TypeError, AttributeError, IndexError):
         message = f"YouTube answered with error {status}."
-    return YouTubeError(message)
+    kind = (LimitReached if reason in LIMITS else Temporary if status >= 500 or status == 429 or reason in TEMPORARY
+            else FileProblem if reason in ABOUT_THE_FILE else YouTubeError)
+    return kind(message)
 
 
 def _send(request):
@@ -82,7 +119,7 @@ def _send(request):
     except urllib.error.HTTPError as e:
         return e.code, e.headers, e.read()
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
-        raise YouTubeError("Couldn't reach Google. Check the internet connection.") from e
+        raise Temporary("Couldn't reach Google. Check the internet connection.") from e
 
 
 # ---------------------------------------------------------------- signing in
@@ -110,7 +147,8 @@ def _ask_token(fields):
     if status != 200:
         if reply.get("error") == "invalid_grant":
             raise SignInNeeded("The Google sign-in has expired or was removed. Sign in again.")
-        raise YouTubeError(f"Google refused the sign-in ({reply.get('error', status)}).")
+        kind = Temporary if status >= 500 or status == 429 else YouTubeError
+        raise kind(f"Google refused the sign-in ({reply.get('error', status)}).")
     reply["expires_at"] = time.time() + reply.get("expires_in", 3600)
     return reply
 
@@ -172,22 +210,29 @@ def sign_in(open_browser, cancelled=lambda: False):
 
 
 def access_token(renew=False):
-    token = _read(TOKEN)
-    if not token.get("refresh_token"):
-        raise SignInNeeded("Sign in first.")
-    if renew or token.get("expires_at", 0) < time.time() + 120:
-        token.update(_ask_token({"grant_type": "refresh_token", "refresh_token": token["refresh_token"]}))
-        _write_private(TOKEN, token)
-    return token["access_token"]
+    with _token_lock:
+        token = _read(TOKEN)
+        if not token.get("refresh_token"):
+            raise SignInNeeded("Sign in first.")
+        if renew or token.get("expires_at", 0) < time.time() + 120:
+            token.update(_ask_token({"grant_type": "refresh_token", "refresh_token": token["refresh_token"]}))
+            _write_private(TOKEN, token)
+        return token["access_token"]
 
 
-def _get(what, **query):
+def _call(method, what, **query):
+    """-> (status, body)"""
     url = f"{API}/{what}?{urllib.parse.urlencode(query)}"
     for renew in (False, True):
         status, _, body = _send(urllib.request.Request(
-            url, headers={"Authorization": f"Bearer {access_token(renew)}"}))
+            url, headers={"Authorization": f"Bearer {access_token(renew)}"}, method=method))
         if status != 401:
             break
+    return status, body
+
+
+def _get(what, **query):
+    status, body = _call("GET", what, **query)
     if status != 200:
         raise _error(status, body)
     return json.loads(body)
@@ -216,10 +261,176 @@ def picture(url):
     return body if status == 200 else b""
 
 
+def video_statuses(ids):
+    """-> {id: its status as YouTube has it ("privacyStatus", "uploadStatus"…)}, without those it can't find"""
+    found = {}
+    for i in range(0, len(ids), 50):
+        for item in _get("videos", part="status", id=",".join(ids[i:i + 50]), maxResults=50).get("items", []):
+            found[item["id"]] = item["status"]
+    return found
+
+
 def video_status(video_id):
-    """The video's status as YouTube has it ("privacyStatus", "uploadStatus"…), or None if it can't be found."""
-    items = _get("videos", part="status", id=video_id).get("items")
-    return items[0]["status"] if items else None
+    return video_statuses([video_id]).get(video_id)
+
+
+def _delete_video(video_id):
+    """Delete a video from the channel, and make sure it's gone."""
+    for attempt in range(4):
+        status, body = _call("DELETE", "videos", id=video_id)
+        if status != 404:
+            break
+        if attempt < 3:
+            time.sleep(2)  # gone already, or so new that YouTube can't find it yet
+    if status not in (200, 204, 404):
+        raise _error(status, body)
+    for _ in range(5):
+        if (video_status(video_id) or {"uploadStatus": "deleted"}).get("uploadStatus") == "deleted":
+            return
+        time.sleep(2)
+    raise Temporary("YouTube hasn't confirmed that the video is gone yet.")
+
+
+# ---------------------------------------------------------------- unfinished uploads
+
+def key(path):
+    return str(Path(path).resolve())
+
+
+def _note(path, new=False, **fields):
+    """Change what's saved about path's upload. Unless new, only if there is something."""
+    with _sessions_lock:
+        records = _read(SESSIONS)
+        if new:
+            records[key(path)] = fields
+        elif key(path) in records:
+            records[key(path)].update(fields)
+        else:
+            return
+        _write_private(SESSIONS, records)
+
+
+def unfinished():
+    """-> {path: {"title", "description", "size", "sent", "channel", "video", "discard"}}, without the addresses
+
+    "video" is set once YouTube has all of it; "discard" if it was cancelled but isn't removed from YouTube yet.
+    """
+    return {path: {k: v for k, v in record.items() if k != "uri"} for path, record in _read(SESSIONS).items()}
+
+
+def finished(path):
+    """Forget path's upload: everything that had to happen after it is done."""
+    with _sessions_lock:
+        records = _read(SESSIONS)
+        if records.pop(key(path), None):
+            _write_private(SESSIONS, records)
+
+
+def mark_discard(path):
+    _note(path, discard=True)
+
+
+def _session(method, uri, headers, body=None, cancelled=lambda: False):
+    """One request to an upload's own address -> (status, headers, body). Notices cancelled() within a second or so."""
+    parts = urllib.parse.urlsplit(uri)
+    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    connection = kind(parts.netloc, timeout=30)
+    try:
+        connection.putrequest(method, f"{parts.path}?{parts.query}")
+        for name, value in {"Authorization": f"Bearer {access_token()}", **headers}.items():
+            connection.putheader(name, value)
+        connection.endheaders()
+        sock = connection.sock
+        sock.settimeout(1)
+        moved = time.monotonic()
+
+        def check():
+            if cancelled():
+                raise Cancelled
+            if time.monotonic() - moved > STUCK:
+                raise TimeoutError
+        while body and (data := body.read()):
+            left = memoryview(data)
+            while left:
+                try:
+                    left = left[sock.send(left):]
+                    moved = time.monotonic()
+                except TimeoutError:
+                    check()
+        moved = time.monotonic()
+        while not select.select([sock], [], [], 1)[0]:
+            check()
+        sock.settimeout(30)
+        reply = connection.getresponse()
+        return reply.status, reply.headers, reply.read()
+    finally:
+        connection.close()
+
+
+def _received(headers):
+    got = headers.get("Range")
+    return int(got.rpartition("-")[2]) + 1 if got else 0
+
+
+def _state(uri, size):
+    """What became of an upload -> ("done", video id), ("open", bytes received) or ("gone", None)"""
+    for renew in (False, True):
+        if renew:
+            access_token(True)
+        try:
+            status, headers, body = _session("PUT", uri, {"Content-Range": f"bytes */{size}", "Content-Length": "0"})
+        except (OSError, http.client.HTTPException) as e:
+            raise Temporary("Couldn't reach Google. Check the internet connection.") from e
+        if status != 401:
+            break
+    if status in (200, 201):
+        return "done", json.loads(body)["id"]
+    if status == 308:
+        return "open", _received(headers)
+    if status in (401, 403, 429) or status >= 500:
+        raise Temporary(f"YouTube answered with error {status}.")
+    return "gone", None
+
+
+def _end_session(uri):
+    try:
+        _session("DELETE", uri, {"Content-Length": "0"})
+    except (OSError, http.client.HTTPException) as e:
+        raise Temporary("Couldn't reach Google. Check the internet connection.") from e
+
+
+def discard(path):
+    """Remove path's upload from YouTube, finished or not -> (video id if there was one, whether that's certain)
+
+    Only ever deletes the video this very upload made. If it fails, the upload stays marked, to try again later.
+    """
+    mark_discard(path)
+    record = _read(SESSIONS).get(key(path))
+    if not record:
+        return "", True
+    video, certain = record.get("video", ""), True
+    for attempt in range(5) if not video else ():
+        state, value = _state(record["uri"], record["size"])
+        if state == "gone":  # it has expired; if everything had been sent, it may have become a video first
+            certain = attempt > 0 or record.get("sent", 0) < record["size"]
+            break
+        if state == "open":
+            _end_session(record["uri"])  # Google documents this for its other services, not for YouTube, so check
+            state, value = _state(record["uri"], record["size"])
+            if state == "gone" or state == "open" and value < record["size"]:
+                break  # without the rest of the file it can't become a video
+        if state == "done":
+            video = value
+            _note(path, video=video)
+            break
+        time.sleep(2)
+    else:
+        if not video:
+            raise Temporary("YouTube is still busy with that upload.")
+    if video:
+        _delete_video(video)
+    finished(path)
+    return video, certain
 
 
 # ---------------------------------------------------------------- uploading
@@ -229,32 +440,22 @@ def clean_title(text):
 
 
 class _Body:
-    """The rest of a file from offset, for http.client to send; reports progress as it's read."""
+    """The rest of a file from offset, block by block; reports progress as it's read."""
 
     def __init__(self, file, offset, progress, cancelled):
         self.file, self.sent, self.progress, self.cancelled = file, offset, progress, cancelled
         file.seek(offset)
 
-    def read(self, _size=-1):
+    def read(self):
         if self.cancelled():
             raise Cancelled
         self.progress(self.sent)  # everything before this block has been handed to the network
-        data = self.file.read(BLOCK)
+        try:
+            data = self.file.read(BLOCK)
+        except OSError as e:
+            raise FileProblem("The video file couldn't be read.") from e
         self.sent += len(data)
         return data
-
-
-def _put(uri, headers, body=b""):
-    parts = urllib.parse.urlsplit(uri)
-    kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    connection = kind(parts.netloc, timeout=120)
-    try:
-        connection.request("PUT", f"{parts.path}?{parts.query}", body,
-                           {"Authorization": f"Bearer {access_token()}", **headers})
-        reply = connection.getresponse()
-        return reply.status, reply.headers, reply.read()
-    finally:
-        connection.close()
 
 
 def _start_session(path, size, title, description):
@@ -275,57 +476,105 @@ def _start_session(path, size, title, description):
     return headers["Location"]
 
 
+def _open(path):
+    try:
+        return win.open_unshared(path)
+    except OSError as e:
+        raise FileProblem("Another program is still using that file, perhaps still recording it."
+                          if getattr(e, "winerror", 0) == 32 else "That file can't be opened.") from e
+
+
 def upload(path, title, description="", progress=lambda sent, size: None, cancelled=lambda: False,
            waiting=lambda seconds: None, channel_id=""):
-    """Upload path as an unlisted video -> its id. The file is only read.
+    """Upload path as an unlisted video -> its id. The file is only read, and nothing can write to it meanwhile.
 
-    With channel_id, refuses unless the sign-in is for that channel.
-
-    An upload that was cut off or cancelled carries on where it stopped when the same file and title are
-    uploaded again.
+    With channel_id, refuses unless the sign-in is for that channel. An unfinished upload of the same file carries on
+    where it stopped, under the title it started with. It stays in unfinished() until finished(path) is called, so
+    call that once the id is safely saved.
     """
     path = Path(path).resolve()
-    info = path.stat()
-    if not info.st_size:
-        raise YouTubeError("That file is empty.")
-    if channel_id:
-        now = channel()
-        if now["id"] != channel_id:
-            raise YouTubeError(f"Stopped: the sign-in is for {now['name']}, not the channel you confirmed.")
-    size, job = info.st_size, [str(path), info.st_size, info.st_mtime_ns, title, channel_id]
-    saved = _read(SESSION)
-    uri = saved.get("uri") if saved.get("job") == job else None
-    fails, best = 0, 0                # failures since the upload last got further, and how far that was
+    record = _read(SESSIONS).get(str(path), {})
+    if record.get("discard"):
+        discard(path)
+        record = {}
+    with _open(path) as f:
+        info = path.stat()
+        size, file = info.st_size, [info.st_size, info.st_mtime_ns, channel_id]
+        if not size:
+            raise FileProblem("That file is empty.")
+        if record and record["file"] != file:  # the file or channel changed, so start again
+            if not record.get("video"):
+                try:
+                    _end_session(record["uri"])
+                except YouTubeError:
+                    pass
+            finished(path)
+            record = {}
+        if record.get("video"):
+            progress(size, size)
+            return record["video"]
+        return _upload(f, path, size, file, record, title, description, progress, cancelled, waiting, channel_id)
+
+
+def _upload(f, path, size, file, record, title, description, progress, cancelled, waiting, channel_id):
+    uri, sent, saved = record.get("uri"), record.get("sent", 0), time.monotonic()
     offset = None if uri else 0       # None = ask YouTube how much it has
-    with path.open("rb") as f:
+    fails, best, since = 0, 0, 0      # failures since the upload last got further, how far that was, since when
+    checked, renew = not channel_id, False
+
+    def tell(now):
+        nonlocal sent, saved
+        sent = now
+        progress(now, size)
+        if time.monotonic() - saved > SAVE_EVERY:
+            save()
+
+    def save():
+        nonlocal saved
+        saved = time.monotonic()
+        try:
+            _note(path, sent=sent)
+        except OSError:
+            pass  # only used to show how far it got
+
+    try:
         while True:
             if cancelled():
                 raise Cancelled
-            if not uri:
-                uri, offset = _start_session(path, size, title, description), 0
-                _write_private(SESSION, {"job": job, "uri": uri})
-            asked = offset is None
+            status, asked = 0, False  # 0 = connection lost
             try:
+                if renew:
+                    access_token(True)
+                    renew = False
+                if not checked:
+                    now = channel()
+                    if now["id"] != channel_id:
+                        raise YouTubeError(f"Stopped: the sign-in is for {now['name']}, not the channel you confirmed.")
+                    checked = True
+                if not uri:
+                    uri, offset = _start_session(path, size, title, description), 0
+                    _note(path, new=True, file=file, uri=uri, title=title, description=description, size=size, sent=0,
+                          channel=channel_id)
+                    if cancelled():
+                        raise Cancelled
+                asked = offset is None
                 if asked:
-                    status, headers, body = _put(uri, {"Content-Range": f"bytes */{size}", "Content-Length": "0"})
+                    status, headers, body = _session(
+                        "PUT", uri, {"Content-Range": f"bytes */{size}", "Content-Length": "0"}, cancelled=cancelled)
                 else:
-                    status, headers, body = _put(
-                        uri, {"Content-Range": f"bytes {offset}-{size - 1}/{size}",
-                              "Content-Length": str(size - offset)},
-                        _Body(f, offset, lambda sent: progress(sent, size), cancelled))
-            except (OSError, http.client.HTTPException):
-                status = 0  # connection lost
-            except YouTubeError as e:
-                if isinstance(e, SignInNeeded):
-                    raise
-                status = 0
+                    status, headers, body = _session(
+                        "PUT", uri, {"Content-Range": f"bytes {offset}-{size - 1}/{size}",
+                                     "Content-Length": str(size - offset)},
+                        _Body(f, offset, tell, cancelled), cancelled)
+            except (Temporary, OSError, http.client.HTTPException):
+                pass
             if status in (200, 201):
-                SESSION.unlink(missing_ok=True)
+                video, sent = json.loads(body)["id"], size
+                _note(path, video=video, sent=size)
                 progress(size, size)
-                return json.loads(body)["id"]
+                return video
             if status == 308:  # YouTube says how much it has; carry on from there
-                got = headers.get("Range")
-                offset = int(got.rpartition("-")[2]) + 1 if got else 0
+                offset = _received(headers)
                 if offset > best:
                     best, fails = offset, 0
                 elif not asked:
@@ -334,23 +583,28 @@ def upload(path, title, description="", progress=lambda sent, size: None, cancel
                     continue
                 offset = None
             elif status in (404, 410):  # YouTube no longer knows this upload: start it again
-                SESSION.unlink(missing_ok=True)
-                uri, best = None, 0
+                finished(path)
+                uri, best, sent = None, 0, 0
             elif status == 401:
-                access_token(renew=True)
-                offset = None
+                renew, offset = True, None
             elif status and status < 500 and status != 429:
-                SESSION.unlink(missing_ok=True)
+                finished(path)
                 raise _error(status, body)
-            else:
+            elif uri:
                 offset = None
+            if cancelled():
+                raise Cancelled
             fails += 1
-            if fails > MAX_FAILS:
-                raise YouTubeError("The upload keeps getting cut off. Upload the same file again to carry on.")
-            delay = min(60, 2 ** (fails - 1)) + secrets.randbelow(1000) / 1000
+            if fails == 1:
+                since = time.monotonic()
+            if fails > MAX_FAILS and time.monotonic() - since > GIVE_UP:
+                raise Temporary("The upload keeps getting cut off, so it's paused. Resume it to carry on.")
+            delay = min(60, 2 ** min(fails - 1, 6)) + secrets.randbelow(1000) / 1000
             waiting(delay)
             end = time.monotonic() + delay
             while time.monotonic() < end:
                 if cancelled():
                     raise Cancelled
                 time.sleep(0.1)
+    finally:
+        save()

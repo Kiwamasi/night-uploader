@@ -1,7 +1,7 @@
 # Night Uploader
 
 A Windows app that archives the user's own gameplay to their own YouTube channel overnight. In development:
-the window, single uploads and the wake test work; the nightly run isn't built.
+the window, uploading one video or the whole queue, and the wake test work; the nightly run isn't built.
 
 ## Rules
 
@@ -48,11 +48,30 @@ which makes the recordings. Its exports are lossless and large by default; it ca
 - `app/files.py`: `move_to_done`. After an upload from the queue is confirmed unlisted, its file moves to the same
   subfolder of Done, never replacing anything (agreed with the user). Files picked from elsewhere are left alone.
 - `app/log.py`: `night_uploader.log` (gitignored), shown on the Log page. Log anything worth knowing, never secrets.
-- `app/youtube.py`: sign-in, channel, resumable uploads, status. Standard library only, no Qt; never prints or logs.
-  Private files it and the window write (gitignored): `token.json`, `upload_session.json`, `history.json`.
+- `app/youtube.py`: sign-in, channel, resumable uploads, status, deleting cancelled uploads. Standard library only, no
+  Qt; never prints or logs. Private files it and the window write (gitignored): `token.json`, `upload_sessions.json`,
+  `history.json`.
 - `Upload Test.pyw` / `app/upload_test.py`: the first, small upload window. `main.py` uses its `Worker`.
 - `docs/`: GitHub Pages site (homepage and privacy policy). Google's app settings link to both pages, so don't move or
   rename them. Keep the privacy policy true to what the app does.
+
+## Uploads: how they stay safe
+
+- `upload_sessions.json` holds one record per file, from the session's start until `youtube.finished(path)`. The window
+  calls that last, after History, the unlisted check and the move, so a crash at any point resumes instead of uploading
+  twice. `unfinished()` lists them without the session addresses.
+- Pause = stop and keep the record. Cancel = `mark_discard` at once, then `discard`: ask the session what became of it,
+  end it, or delete the video and confirm it's gone. Only ever delete an id that this very upload returned. A
+  discard that fails stays marked; `Window.tidy` retries it at start and every 10 minutes.
+- Google documents ending a session with DELETE for Cloud Storage, not for YouTube, so `discard` asks again afterwards.
+  Without the rest of the file, an unfinished session can't become a video.
+- `Worker.commit()` is the point of no return, just before the file moves. While the cancel question is open it waits.
+- `win.open_unshared` keeps anything from writing to the file during its upload, and refuses one still being recorded.
+- Error types decide what the queue run does: `FileProblem` skips that file, anything else (`Temporary` after its
+  retries, `LimitReached`, `SignInNeeded`, wrong channel) ends the run and leaves the rest queued. So does a video that
+  isn't confirmed unlisted.
+- The run (`Window.all_clicked`, `step`) skips files changed in the last 2 minutes and ones the user cancelled.
+- YouTube can fail or reject a video after accepting it, so `tidy` re-checks the last 7 days' uploads.
 
 ## Windows notes
 
@@ -87,6 +106,7 @@ which makes the recordings. Its exports are lossless and large by default; it ca
 - Titles: at most 100 characters, no `<` or `>`.
 - With "Testing" status, sign-ins expire after 7 days. Otherwise a refresh token can still stop working, e.g. if revoked
   or unused for six months. The "unverified app" warning at sign-in is expected.
+- `videos.delete` works with the `youtube` scope and costs 50 units.
 - Resumable uploads: save the session URI, ask the server how much it has (308 + `Range` header) and carry on from the
   next byte. Back off exponentially on 5xx errors.
 

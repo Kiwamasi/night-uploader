@@ -1,7 +1,7 @@
 """Night Uploader's window.
 
-Working: the queue view, uploading one video, the summary, the account, and the PC check. The nightly run isn't
-built: its choices are saved for when it is, and the pages say so.
+Working: uploading one video or the whole queue, pausing and cancelling, the summary, the account, and the PC check.
+The nightly run isn't built: its choices are saved for when it is, and the pages say so.
 """
 import concurrent.futures
 import datetime as dt
@@ -10,6 +10,7 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -36,6 +37,10 @@ HISTORY = youtube.ROOT / "history.json"  # private; .gitignore covers it
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".m4v", ".ts", ".flv", ".avi", ".webm")
 NIGHT_SOON = "Not running yet"
 NEXT_SHOWN = 5  # videos listed under Up next
+RECENT = 120    # seconds a file must have been left alone before the queue uploads it by itself
+TIDY_EVERY = 10 * 60 * 1000  # ms between looking at how recent uploads are doing
+WATCHED = 7     # days an upload is looked at after it's done
+history_lock = threading.RLock()
 ASLEEP = "The PC must be asleep to be woken. It can't be woken if it's shut down."
 
 
@@ -51,16 +56,34 @@ def load_history():
         return []
 
 
-def save_history(entry):
-    """Add entry, or replace the one for the same video."""
-    entries = load_history()
-    if any(e["id"] == entry["id"] for e in entries):
-        entries = [entry if e["id"] == entry["id"] else e for e in entries]
-    else:
-        entries.insert(0, entry)
+def write_history(entries):
     tmp = HISTORY.with_suffix(".tmp")
     tmp.write_text(json.dumps(entries, indent=1), encoding="utf-8")
     tmp.replace(HISTORY)
+
+
+def save_history(entry):
+    """Add entry, or replace the one for the same video."""
+    with history_lock:
+        entries = load_history()
+        if any(e["id"] == entry["id"] for e in entries):
+            entries = [entry if e["id"] == entry["id"] else e for e in entries]
+        else:
+            entries.insert(0, entry)
+        write_history(entries)
+
+
+def forget_history(video):
+    with history_lock:
+        write_history([e for e in load_history() if e["id"] != video])
+
+
+def trouble(entry):
+    """What YouTube says is wrong with an uploaded video, or \"\"."""
+    state, reason = entry.get("state", ""), entry.get("reason", "")
+    reason = f" ({reason})" if reason else ""
+    return {"failed": f"YouTube couldn't process it{reason}", "rejected": f"Rejected by YouTube{reason}",
+            "deleted": "No longer on YouTube"}.get(state, "")
 
 
 def look_at(path):
@@ -99,6 +122,8 @@ def round_picture(data, size):
 
 class Window(QMainWindow):
     looked = Signal(str, float, bytes)  # path, length, picture
+    removed = Signal(str, object)       # path, what remove() returned
+    checked = Signal(object, object)    # video ids asked about, {id: status}
 
     def __init__(self):
         super().__init__()
@@ -114,6 +139,14 @@ class Window(QMainWindow):
         self.seen = {}  # path -> (length, QPixmap), so nothing is looked at twice
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
         self.looked.connect(self.on_looked)
+        self.back = concurrent.futures.ThreadPoolExecutor(max_workers=1)  # small YouTube jobs beside an upload
+        self.removed.connect(self.on_removed)
+        self.checked.connect(self.on_checked)
+        self.run = None         # uploading the whole queue: {"stop", "failed", "done"}
+        self.run_text = ""
+        self.paused_run = ""    # the upload that was paused during such a run
+        self.unfinished, self.paused_rows, self.resume_btns = youtube.unfinished(), [], []
+        self.removing, self.told = set(), set()
 
         self.pages, self.nav = QStackedWidget(), QButtonGroup(self)
         root = QWidget()
@@ -145,6 +178,9 @@ class Window(QMainWindow):
         self.log_timer = QTimer(self, interval=1500)  # the PC check writes to the log from another process too
         self.log_timer.timeout.connect(self.show_log)
         self.log_timer.start()
+        self.tidy_timer = QTimer(self, interval=TIDY_EVERY)
+        self.tidy_timer.timeout.connect(self.tidy)
+        self.tidy_timer.start()
         if youtube.signed_in():
             self.check_account()
 
@@ -258,25 +294,39 @@ class Window(QMainWindow):
         self.refresh()
 
     def setup_box(self):
-        """What to show until both folders are chosen."""
-        rows = {}
-        box = panel(label("Choose your folders first", "h2"),
-                    label("Uploading and the schedule stay off until both are set.", "dim", wrap=True))
-        for key, name, hint in (("queue", "Queue folder", "Recordings waiting to be uploaded."),
-                                ("done", "Done folder", "Where recordings go once they're uploaded.")):
-            b = button("Choose", lambda k=key: self.choose_folder(k), icon="folder")
-            rows[key] = b
-            box.layout().addWidget(setting(name, hint, b))
-        self.setups.append((box, rows))
+        """The two folders with their paths. Always shown; until both are chosen it says so."""
+        title, note, rows = label("", "h2"), label("Uploading and the schedule stay off until both are set.", "dim",
+                                                   wrap=True), {}
+        box = panel(title, note)
+        for key, name in (("queue", "Queue folder"), ("done", "Done folder")):
+            b, path = button("Choose", lambda k=key: self.choose_folder(k), icon="folder"), label("", "dim", wrap=True)
+            path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            text = QVBoxLayout()
+            text.setSpacing(2)
+            text.addWidget(label(name))
+            text.addWidget(path)
+            line_ = QHBoxLayout()
+            line_.addLayout(text, 1)
+            line_.addWidget(b)
+            box.layout().addLayout(line_)
+            rows[key] = (b, path)
+        self.setups.append((title, note, rows))
         return box
+
+    def folder_text(self, key):
+        path = self.settings.value(key, "")
+        if not path:
+            return "Not chosen. " + ("Recordings waiting to be uploaded." if key == "queue" else
+                                     "Where recordings go once they're uploaded.")
+        return str(Path(path)) + ("" if self.folder(key) else "  (can't be found)")
 
     # ------------------------------------------------------------ queue
     def queue_page(self):
         area, box = scroll_page()
         self.queue_info = label("", "dim")
+        self.all_btns = [button("Upload all", self.all_clicked, "primary") for _ in range(2)]  # here and on Summary
         box.addLayout(row(label("Queue", "h1"), self.queue_info, None,
-                          button("Refresh", self.load_queue, icon="refresh"),
-                          button("Choose folder", lambda: self.choose_folder("queue"), icon="folder")))
+                          button("Refresh", self.load_queue, icon="refresh"), self.all_btns[0]))
         self.tonight = label("", wrap=True)
         box.addWidget(self.setup_box())
         box.addWidget(panel(row(label("Tonight", "h2"), label(NIGHT_SOON, "soon"), None,
@@ -293,6 +343,7 @@ class Window(QMainWindow):
         """List the queue folder and one level of folders inside it, whose names are shown as the game."""
         folder, done = self.settings.value("queue", ""), self.folder("done")
         uploaded = {(e.get("path"), e.get("size")) for e in load_history()}
+        self.unfinished, skipped = youtube.unfinished(), self.skipped()
         files = []
         try:
             for p in (Path(folder).iterdir() if folder else ()):
@@ -313,10 +364,13 @@ class Window(QMainWindow):
         for made, size, f in files:
             game = f"{f.parent.name}  ·  " if f.parent != Path(folder) else ""
             details = f"{game}{fmt_size(size)}  ·  {dt.datetime.fromtimestamp(made):%d %b %Y}"
-            sent = (str(f), size) in uploaded
+            record = self.record(f)
+            sent = (str(f), size) in uploaded and not record
             if not sent:
                 self.queue_files.append((f, details))
-            card = Card(f.stem, details + ("\nAlready uploaded" if sent else ""),
+            state = ("Already uploaded" if sent else self.paused_text(record) if record else
+                     "Cancelled. Upload all skips it." if str(f) in skipped else "")
+            card = Card(f.stem, details + (f"\n{state}" if state and str(f) != self.uploading else ""),
                         f"{f.name}\nClick to upload it now")
             card.clicked.connect(lambda f=f: self.set_clip(f))
             self.queue_cards[str(f)] = card
@@ -331,6 +385,7 @@ class Window(QMainWindow):
             self.last_queue = [f for f, _ in self.queue_files]
             log.add(f"Queue: {len(self.last_queue)} waiting to be uploaded.")
         self.show_next()
+        self.refresh()
 
     def look(self, path):
         """Get a video's length and picture in the background."""
@@ -405,12 +460,14 @@ class Window(QMainWindow):
         self.bar.setTextVisible(False)
         self.status = label("", wrap=True)
         self.upload_btn = button("Upload", self.upload_clicked, "primary")
+        self.pause_btns = [button("Pause", self.pause_clicked) for _ in range(2)]  # here and on Summary
+        self.cancel_btns = [button("Cancel upload", self.cancel_clicked) for _ in range(2)]
         self.details = QWidget()
         inside = QVBoxLayout(self.details)
         inside.setContentsMargins(0, 0, 0, 0)
         inside.setSpacing(16)
         inside.addLayout(columns)
-        inside.addWidget(panel(self.bar, row(self.status, self.upload_btn, stretch=0)))
+        inside.addWidget(panel(self.bar, row(self.status, self.cancel_btns[0], self.pause_btns[0], self.upload_btn, stretch=0)))
         box.addWidget(self.details)
         box.addStretch()
         self.details.hide()
@@ -434,25 +491,29 @@ class Window(QMainWindow):
         if path.suffix.lower() not in VIDEO_EXTS or not path.is_file():
             self.drop.text.setText("That isn't a video file. Try another.")
             return
+        self.show_clip(path)
+
+    def show_clip(self, path):
+        """Put a video on the Upload page."""
         self.path, self.link = path, ""
+        record = self.record(path)
         self.drop.text.setText("Drag and drop a video to upload")
         self.drop.hide()
         self.details.show()
         self.file_label.setText(path.name)
         self.file_info.setText(fmt_size(path.stat().st_size))
-        self.title.setText(youtube.clean_title(path.stem))
-        self.description.clear()
+        self.title.setText(record["title"] if record else youtube.clean_title(path.stem))
+        self.description.setPlainText(record["description"] if record else "")
         self.preview.set(QPixmap(), "")
-        self.bar.setValue(0)
-        self.status.setText("" if self.right_channel() else "Confirm your channel first." if self.channel else
+        self.bar.setValue(int(record["sent"] / record["size"] * 1000) if record else 0)
+        self.status.setText((self.paused_text(record) if record else "") if self.right_channel() else "Confirm your channel first." if self.channel else
                             "Sign in first.")
         self.look(str(path))
         self.refresh()
 
     def upload_clicked(self):
+        """Upload, or resume, the video on the Upload page."""
         if self.worker:
-            self.worker.stopped = True
-            self.say_upload("Cancelling…")
             return
         if not self.right_channel():
             self.go("settings")
@@ -460,34 +521,73 @@ class Window(QMainWindow):
         if not self.folders_ready():
             self.refresh()
             return
+        if self.paused_run and self.paused_run == str(self.path):
+            self.run = {"stop": False, "failed": set(), "done": 0}
+        self.begin()
+
+    def begin(self):
         path, title = self.path, youtube.clean_title(self.title.text())
         description = self.description.toPlainText().replace("<", "").replace(">", "")[:5000]
+        record, self.paused_run = self.record(path), ""
+        if youtube.key(path) in self.removing or not path.is_file():
+            self.end_run("")
+            self.say_upload("The cancelled upload is still being removed. Try again in a moment." if path.is_file()
+                            else "That file can't be found any more.")
+            return
+        size = path.stat().st_size
+        self.skip(path, False)
+        job = self.upload_job(path, title, description, size)
+        self.link, self.first = "", None
+        self.bar.setValue(0)
+        self.say_upload("Starting…")
+        log.add(f"{'Resuming' if record and not record.get('discard') else 'Uploading'} {path.name} ({fmt_size(size)}) "
+                f"as \"{title}\"")
+        self.uploading = str(path)
+        self.now_title.setText(title)
+        self.now_bar.setValue(0)
+        self.show_next()
+        self.look(str(path))
+        win.keep_awake(True)
+        self.start(job, self.on_uploaded, self.say_upload)
 
-        channel = self.settings.value("channel_id", "")
-        size, queue, done = path.stat().st_size, self.folder("queue"), self.folder("done")
+    def upload_job(self, path, title, description, size):
+        """-> the job for one video, which returns {"state": "done", "paused", "cancelled" or "failed", …}
+
+        The next video only starts once this one has its id, is in History, is confirmed unlisted and has moved.
+        """
+        channel, name = self.settings.value("channel_id", ""), self.channel["name"]
+        queue, done = self.folder("queue"), self.folder("done")
 
         def waiting(seconds, worker):
             log.problem(f"Upload interrupted. Trying again in {seconds:.0f} s.")
             worker.note.emit(f"Connection problem. Trying again in {seconds:.0f} s…")
 
-        def job(worker):
+        def upload(worker):
             began = time.monotonic()
+            if (youtube.unfinished().get(youtube.key(path)) or {}).get("discard"):
+                left = self.remove(path)["left"]
+                if left:
+                    raise youtube.Temporary(left)
             video = youtube.upload(path, title, description, worker.progress.emit, worker.cancelled,
                                    lambda s: waiting(s, worker), channel)
             entry = {"id": video, "title": title, "path": str(path), "size": size, "privacy": "",
-                     "when": dt.datetime.now().isoformat(timespec="seconds"), "channel": self.channel["name"]}
+                     "when": dt.datetime.now().isoformat(timespec="seconds"), "channel": name}
             log.add(f"Uploaded \"{title}\" in {fmt_left(time.monotonic() - began)}: https://youtu.be/{video}", log.OK)
             self.remember(entry)  # straight away, so it can't be uploaded twice if something below goes wrong
             worker.note.emit("Uploaded. Checking it with YouTube…")
             try:
                 for _ in range(5):  # a new video can take a moment to show up
+                    if worker.cancelled():
+                        raise youtube.Cancelled
                     status = youtube.video_status(video)
                     if status:
-                        entry["privacy"] = status.get("privacyStatus", "")
+                        entry["privacy"], entry["state"] = status.get("privacyStatus", ""), status.get("uploadStatus", "")
                         break
                     time.sleep(2)
             except youtube.YouTubeError as e:
                 log.problem(f"Couldn't check the video's visibility: {e}")
+            worker.commit()
+            worker.note.emit("Finishing…")
             self.remember(entry)
             moved = ""
             if entry["privacy"] != "unlisted":
@@ -505,19 +605,242 @@ class Window(QMainWindow):
                     except OSError as e:
                         moved = f"It couldn't be moved to Done: {e.strerror or e}."
                         log.problem(f"Couldn't move {path.name} to Done: {e.strerror or e}")
-            return entry, moved
+            if not worker.stopped:  # if the app is closing, the move is finished next time
+                youtube.finished(path)
+            return {"state": "done", "entry": entry, "moved": moved}
 
-        self.link, self.first = "", None
-        self.bar.setValue(0)
-        self.say_upload("Starting…")
-        log.add(f"Uploading {path.name} ({fmt_size(size)}) as \"{title}\"")
-        self.uploading = str(path)
-        self.now_title.setText(title)
-        self.now_bar.setValue(0)
-        self.show_next()
-        self.look(str(path))
-        win.keep_awake(True)
-        self.start(job, self.on_uploaded, self.say_upload)
+        def job(worker):
+            try:
+                return upload(worker)
+            except youtube.Cancelled:
+                if worker.why != "cancel":
+                    return {"state": "paused"}
+                worker.note.emit("Cancelling. Removing it from YouTube…")
+                return {"state": "cancelled", **self.remove(path)}
+            except youtube.YouTubeError as e:  # a problem with one file doesn't stop the rest of the queue
+                return {"state": "failed", "why": str(e), "stop": not isinstance(e, youtube.FileProblem)}
+        return job
+
+    # ------------------------------------------------------------ pausing and cancelling
+    def record(self, path):
+        """What's known about path's unfinished upload, or None."""
+        return self.unfinished.get(youtube.key(path)) if path else None
+
+    @staticmethod
+    def paused_text(record):
+        if record.get("discard"):
+            return "Cancelled. Not removed from YouTube yet."
+        if record.get("video"):
+            return "Uploaded, not checked yet"
+        return f"Paused at {record['sent'] * 100 // record['size']}%"
+
+    def as_listed(self, path):
+        """path as the queue has it, which can be another way of writing the same place."""
+        return next((f for f, _ in self.queue_files if youtube.key(f) == path), Path(path))
+
+    def skipped(self):
+        """Videos the user cancelled, which the queue leaves alone until they're uploaded by hand."""
+        return json.loads(self.settings.value("cancelled", "[]"))
+
+    def skip(self, path, on):
+        paths = [p for p in self.skipped() if p != str(path) and Path(p).is_file()]
+        self.settings.setValue("cancelled", json.dumps(paths + [str(path)] if on else paths))
+
+    def pause_clicked(self):
+        if self.uploading and self.worker.stop("pause"):
+            self.say_upload("Pausing…")
+            self.show_buttons()
+
+    def cancel_clicked(self):
+        if self.uploading:
+            self.cancel(self.uploading)
+        elif self.record(self.path):
+            self.cancel(youtube.key(self.path))
+
+    def cancel(self, path):
+        """Ask, then stop path's upload and remove what's on YouTube."""
+        worker = self.worker if self.uploading == path else None
+        if worker:
+            worker.ask(True)  # so it can't finish while the question is open
+        try:
+            sure = QMessageBox.question(
+                self, APP_NAME, f"Cancel uploading {Path(path).name}?\n\nIt's removed from YouTube, and what has been "
+                "sent so far is lost. The file on your PC isn't touched.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+            if sure and worker and self.worker is worker and worker.stop("cancel"):
+                youtube.mark_discard(path)  # remembered even if the app closes before it's done
+                self.say_upload("Cancelling…")
+                self.show_buttons()
+                return
+        finally:
+            if worker:
+                worker.ask(False)
+        if sure and self.uploading != path and youtube.key(path) in youtube.unfinished():
+            path = youtube.key(path)
+            self.skip(self.as_listed(path), True)
+            log.add(f"Cancelling the paused upload of {Path(path).name}.")
+            youtube.mark_discard(path)
+            self.remove_later(path)
+        elif sure:
+            self.say_upload("Too late to cancel: it had already finished, or had stopped with a problem.")
+
+    @staticmethod
+    def remove(path):
+        """Remove a cancelled upload from YouTube, and from History. Runs off the window's thread."""
+        try:
+            video, certain = youtube.discard(path)
+            if video:
+                forget_history(video)
+        except youtube.YouTubeError as e:
+            return {"left": str(e)}
+        except Exception as e:
+            return {"left": f"Something went wrong ({type(e).__name__})."}
+        return {"left": "", "video": video, "certain": certain}
+
+    def remove_later(self, path):
+        if path not in self.removing:
+            self.removing.add(path)
+
+            def job():
+                result = self.remove(path)
+                try:
+                    self.removed.emit(path, result)
+                except RuntimeError:  # the window has gone
+                    pass
+            self.back.submit(job)
+        self.load_queue()
+
+    def on_removed(self, path, result):
+        self.removing.discard(path)
+        text = self.say_removed(path, result)
+        if self.path and youtube.key(self.path) == path and not self.uploading:
+            self.bar.setValue(0)
+            self.status.setText(text)
+        self.show_history()
+        self.load_queue()
+
+    def say_removed(self, path, result):
+        name = Path(path).name
+        if result["left"]:
+            if path not in self.told:  # it's tried again every few minutes; once in the log is enough
+                log.problem(f"{name} is cancelled but not removed from YouTube yet: {result['left']}")
+            self.told.add(path)
+            return f"Cancelled, but not removed from YouTube yet: {result['left']} The app keeps trying."
+        self.told.discard(path)
+        if not result["certain"]:
+            text = "Cancelled, but YouTube no longer knows this upload and it may have finished first. Check YouTube Studio."
+        elif result["video"]:
+            text = "Cancelled. The video was deleted, and YouTube confirms it's gone."
+        else:
+            text = "Cancelled before it finished, so it never became a video."
+        log.add(f"{name}: {text}", log.OK if result["certain"] else log.PROBLEM)
+        return text
+
+    def tidy(self):
+        """Finish removing cancelled uploads, and see how YouTube got on with recent ones."""
+        if not self.right_channel():
+            return
+        for path, record in youtube.unfinished().items():
+            if record.get("discard") and path != self.uploading and record.get("channel") in ("", self.channel["id"]):
+                self.remove_later(path)
+        now = dt.datetime.now()
+        ids = [e["id"] for e in load_history()
+               if 120 < (now - dt.datetime.fromisoformat(e["when"])).total_seconds() < WATCHED * 86400]
+        if not ids:
+            return
+
+        def job():
+            try:
+                self.checked.emit(ids, youtube.video_statuses(ids))
+            except (youtube.YouTubeError, RuntimeError):  # next time, then; or the window has gone
+                pass
+        self.back.submit(job)
+
+    def on_checked(self, ids, found):
+        changed = False
+        with history_lock:
+            entries = load_history()
+            for e in entries:
+                if e["id"] not in ids:
+                    continue
+                status = found.get(e["id"], {"uploadStatus": "deleted"})
+                new = {"state": status.get("uploadStatus", ""), "privacy": status.get("privacyStatus", e.get("privacy", "")),
+                       "reason": status.get("failureReason") or status.get("rejectionReason") or ""}
+                if all(e.get(k, "") == v for k, v in new.items()):
+                    continue
+                before, privacy = trouble(e), e.get("privacy")
+                e.update(new)
+                changed = True
+                if trouble(e) and trouble(e) != before:
+                    log.problem(f"\"{e['title']}\": {trouble(e)}. The recording is at {e.get('path', '')}")
+                elif privacy == "unlisted" != e["privacy"]:
+                    log.problem(f"\"{e['title']}\" is now {e['privacy']} instead of unlisted.")
+            if changed:
+                write_history(entries)
+        if changed:
+            self.show_history()
+
+    # ------------------------------------------------------------ uploading the whole queue
+    def waiting(self):
+        """What the queue uploads next: paused ones, then the oldest."""
+        skipped = self.skipped()
+        found = [(f, d) for f, d in self.queue_files if str(f) != self.uploading and str(f) not in skipped
+                 and not (self.record(f) or {}).get("discard")]
+        return sorted(found, key=lambda x: not self.record(x[0]))
+
+    def all_clicked(self):
+        if self.run:
+            self.run["stop"] = not self.run["stop"]
+            self.show_next()
+            self.show_buttons()
+        elif self.uploading:  # carry on with the queue once this one is done
+            self.run, self.run_text = {"stop": False, "failed": set(), "done": 0}, ""
+            log.add("Uploading the whole queue after this one.")
+            self.show_next()
+            self.show_buttons()
+        elif not self.worker and self.right_channel() and self.folders_ready():
+            self.run, self.run_text = {"stop": False, "failed": set(), "done": 0}, ""
+            log.add("Uploading the whole queue.")
+            self.go("summary")
+            self.step()
+
+    def step(self):
+        """Start the next video of the run, or end it."""
+        if not self.run or self.worker:
+            return
+        if self.run["stop"]:
+            self.end_run("Stopped after that one, as you asked.")
+            return
+        if not self.right_channel() or not self.folders_ready():
+            self.end_run("Stopped: check the channel and the two folders.")
+            return
+        self.load_queue()
+        busy = 0
+        for f, _ in self.waiting():
+            if str(f) in self.run["failed"]:
+                continue
+            try:
+                recent = abs(time.time() - f.stat().st_mtime) < RECENT
+            except OSError:
+                continue
+            if recent:
+                busy += 1
+                continue
+            self.show_clip(f)
+            self.begin()
+            return
+        failed = len(self.run["failed"])
+        self.end_run(" ".join(filter(None, (
+            f"Finished: {self.run['done']} uploaded.", f"{failed} had a problem: see the log." if failed else "",
+            f"{busy} changed in the last {RECENT // 60} minutes, so left for later." if busy else ""))))
+
+    def end_run(self, text):
+        if self.run:
+            self.run, self.run_text = None, text
+            if text:
+                log.add(f"Queue: {text}")
+            self.show_next()
+            self.refresh()
 
     @staticmethod
     def remember(entry):
@@ -545,7 +868,39 @@ class Window(QMainWindow):
         self.say_upload(text)
 
     def on_uploaded(self, result):
-        entry, moved = result
+        """One video is finished with, one way or another."""
+        state, path = result["state"], str(self.path)
+        self.unfinished = youtube.unfinished()
+        if state == "done":
+            self.show_uploaded(result["entry"], result["moved"])
+            if self.run:
+                self.run["done"] += 1
+                if result["entry"]["privacy"] != "unlisted":
+                    self.end_run("Stopped, because the last video isn't confirmed as unlisted.")
+        elif state == "paused":
+            self.say_upload("Paused. Resume carries on where it stopped." if self.record(self.path) else
+                            "Stopped before anything was sent.")
+            log.add(f"Paused {self.path.name}.")
+            if self.run:
+                self.paused_run = path
+                self.end_run("Paused. Resume carries on with the queue." if self.record(self.path) else "Stopped.")
+        elif state == "cancelled":
+            self.skip(path, True)
+            self.bar.setValue(0)
+            self.say_upload(self.say_removed(youtube.key(path), result))
+        else:
+            self.say_upload(result["why"])
+            log.problem(f"{self.path.name}: {result['why']}")
+            if self.run:
+                self.run["failed"].add(path)
+                if result["stop"]:
+                    self.end_run("Stopped: " + result["why"].removeprefix("Stopped: "))
+        self.show_history()
+        self.load_queue()
+        if self.run:
+            QTimer.singleShot(0, self.step)
+
+    def show_uploaded(self, entry, moved):
         self.link = f"https://youtu.be/{entry['id']}"
         self.link_label.setText(self.link)
         privacy = entry["privacy"]
@@ -556,8 +911,6 @@ class Window(QMainWindow):
             if privacy else "Uploaded, but YouTube couldn't confirm its visibility. Check it in YouTube Studio.")
         if str(self.path) in self.seen:  # keep the picture for the file's new place
             self.seen[entry["path"]] = self.seen[str(self.path)]
-        self.show_history()
-        self.load_queue()
 
     def copy_link(self):
         QApplication.clipboard().setText(self.link)
@@ -586,13 +939,18 @@ class Window(QMainWindow):
         now.setSpacing(20)
         now.addWidget(self.now_thumb)
         now.addLayout(text, 1)
-        now.addWidget(button("Cancel", self.upload_clicked))
+        now.addWidget(self.pause_btns[1])
+        now.addWidget(self.cancel_btns[1])
         box.addWidget(panel(label("Uploading now", "h2"), self.now_idle, self.now_box))
+
+        self.paused_list = QVBoxLayout()
+        self.paused_box = panel(label("Paused", "h2"), self.paused_list)
+        box.addWidget(self.paused_box)
 
         self.next_info = label("", "dim", wrap=True)
         self.next_list = QVBoxLayout()
         self.next_list.setSpacing(12)
-        box.addWidget(panel(row(label("Up next", "h2"), None), self.next_list, self.next_info))
+        box.addWidget(panel(row(label("Up next", "h2"), None, self.all_btns[1]), self.next_list, self.next_info))
 
         box.addWidget(label("History", "h2"))
         self.history_empty = label("Videos you upload with this app will show here.", "dim")
@@ -603,13 +961,14 @@ class Window(QMainWindow):
         return area
 
     def show_next(self):
-        """List the videos the queue would upload next, oldest first."""
+        """List the paused uploads, and the videos the queue would upload next."""
+        self.show_paused()
         for w in self.next_rows.values():
             self.next_list.removeWidget(w)
             w.hide()
             w.deleteLater()
         self.next_rows = {}
-        waiting = [(f, d) for f, d in self.queue_files if str(f) != self.uploading]
+        waiting = self.waiting()
         for i, (f, details) in enumerate(waiting[:NEXT_SHOWN]):
             w = ListRow(i + 1, f.stem, details)
             w.clicked.connect(lambda f=f: self.set_clip(f))
@@ -618,15 +977,56 @@ class Window(QMainWindow):
             if str(f) in self.seen:
                 self.show_look(str(f))
         more = len(waiting) - NEXT_SHOWN
-        self.next_info.setText((f"And {more} more.  " if more > 0 else "") + (
-            "The next one doesn't start by itself yet. Click a video to upload it." if waiting else
-            "Nothing is waiting in the queue."))
+        self.next_info.setText("  ".join(filter(None, (
+            f"And {more} more." if more > 0 else "", self.run_text if not self.run else "",
+            "Nothing else is waiting in the queue." if not waiting else
+            "It stops after this one." if self.run and self.run["stop"] else
+            "The next one starts by itself once this one is confirmed and moved." if self.run else
+            "Upload all does them one after another, or click a video to upload just that one."))))
+
+    def show_paused(self):
+        self.unfinished = youtube.unfinished()
+        for w in self.paused_rows:
+            self.paused_list.removeWidget(w)
+            w.hide()
+            w.deleteLater()
+        self.paused_rows, self.resume_btns = [], []
+        uploading = youtube.key(self.uploading) if self.uploading else ""
+        for path, record in self.unfinished.items():
+            if path == uploading:
+                continue
+            here, discard, buttons = Path(path).is_file(), record.get("discard"), QWidget()
+            r = QHBoxLayout(buttons)
+            r.setContentsMargins(0, 0, 0, 0)
+            r.setSpacing(12)
+            if discard:
+                b = button("Try again", lambda p=path: self.remove_later(p))
+                b.setEnabled(path not in self.removing)
+                r.addWidget(b)
+            else:
+                r.addWidget(button("Cancel upload", lambda p=path: self.cancel(p)))
+                if here:
+                    b = button("Resume", lambda p=path: self.resume(p), "primary")
+                    self.resume_btns.append(b)
+                    r.addWidget(b)
+            text = "Cancelled. Removing it from YouTube…" if path in self.removing else self.paused_text(record)
+            w = setting(record["title"], f"{text}  ·  {fmt_size(record['size'])}" + (
+                "" if here or discard else "  ·  The file can't be found any more"), buttons)
+            self.paused_rows.append(w)
+            self.paused_list.addWidget(w)
+        self.paused_box.setVisible(bool(self.paused_rows))
+
+    def resume(self, path):
+        if not self.worker:
+            self.show_clip(self.as_listed(path))
+            self.upload_clicked()
 
     def show_history(self):
         self.history_cards = []
         for e in load_history():
             when = dt.datetime.fromisoformat(e["when"])
-            state = e.get("privacy", "").capitalize() or "Visibility not confirmed"
+            state = trouble(e) or (e.get("privacy", "").capitalize() or "Visibility not confirmed") + (
+                "  ·  Processing" if e.get("state") == "uploaded" else "")
             card = Card(e["title"], f"{state}  ·  {fmt_size(e['size'])}\n{when:%d %b %Y, %H:%M}  ·  {e.get('channel', '')}",
                         "Click to open it on YouTube")
             card.path = e.get("path", "")
@@ -826,6 +1226,7 @@ class Window(QMainWindow):
             "can't upload over 15 minutes yet: verify it at youtube.com/verify"))) or "Signed in")
         if self.path and not self.link:
             self.status.setText("" if self.right_channel() else "Confirm your channel first.")
+        self.tidy()
         for w, size in ((self.big_avatar, 64), (self.avatar, 32)):
             picture = round_picture(data, size)
             if picture:
@@ -844,6 +1245,8 @@ class Window(QMainWindow):
                 says("Cancelled." if error == "cancelled" else error)
                 what = "Upload" if uploading else "Sign-in"
                 log.add(f"{what} cancelled.") if error == "cancelled" else log.problem(f"{what} problem: {error}")
+                if uploading:
+                    self.end_run(f"Stopped: {error}")
             else:
                 finished(result)
             self.show_next()
@@ -851,7 +1254,7 @@ class Window(QMainWindow):
 
         self.worker = Worker(job, self)
         self.worker.progress.connect(self.on_progress)
-        self.worker.note.connect(says)
+        self.worker.note.connect(lambda text: (says(text), self.show_buttons()))
         self.worker.open_url.connect(lambda url: QDesktopServices.openUrl(QUrl(url)))
         self.worker.done.connect(done)
         self.worker.start()
@@ -860,25 +1263,31 @@ class Window(QMainWindow):
     def refresh(self):
         busy, title = self.worker is not None, youtube.clean_title(self.title.text())
         ready = self.folders_ready()
-        for box, buttons in self.setups:
-            box.setVisible(not ready)
-            for key, b in buttons.items():
-                b.setText("  Chosen" if self.folder(key) else "  Choose")
+        for heading, note, rows in self.setups:
+            heading.setText("Folders" if ready else "Choose your folders first")
+            note.setVisible(not ready)
+            for key, (b, path) in rows.items():
+                b.setText("  Change" if self.settings.value(key, "") else "  Choose")
+                path.setText(self.folder_text(key))
         for w in (*self.plan, self.top_upload, self.queue_grid):
             w.setEnabled(ready)
         for key, w in self.folder_labels.items():
-            path = self.settings.value(key, "")
-            w.setText("Not chosen" if not path else path if self.folder(key) else f"{path} (can't be found)")
+            w.setText(self.folder_text(key))
         self.now_box.setVisible(bool(self.uploading))
         self.now_idle.setVisible(not self.uploading)
         for w in (self.title, self.description, self.change_btn, self.sign_btn):
             w.setEnabled(not busy)
         self.check.start_btn.setEnabled(not busy)  # sleeping would cut an upload off
         self.title_count.setText(f"{len(self.title.text())}/100")
-        self.upload_btn.setText("Cancel" if busy else "Upload" if self.right_channel() else "Confirm channel" if self.channel
-                                else "Sign in")
-        self.upload_btn.setVisible(busy or not self.link)
-        self.upload_btn.setEnabled(busy or bool(ready and self.path and title))
+        record = self.record(self.path)
+        if record and not record.get("discard"):  # it carries on under the title it started with
+            self.title.setEnabled(False)
+            self.description.setEnabled(False)
+        self.upload_btn.setText(("Resume" if record and not record.get("discard") else "Upload")
+                                if self.right_channel() else "Confirm channel" if self.channel else "Sign in")
+        self.upload_btn.setVisible(not self.uploading and not self.link)
+        self.upload_btn.setEnabled(bool(not busy and ready and self.path and title))
+        self.show_buttons()
         self.link_box.setVisible(bool(self.link))
         self.copy_btn.setText("Copy")
         self.account.setText(self.channel["name"] if self.channel else "Not signed in")
@@ -897,19 +1306,40 @@ class Window(QMainWindow):
         self.finish_time.setEnabled(self.finish.currentData() == "time")
         end = f"by {self.finish_time.text()}" if self.finish.currentData() == "time" else "once the queue is empty"
         self.tonight.setText("Choose your Queue and Done folders first." if not ready else f"Planned: wake at {self.wake_time.text()}, finish {end}." if self.night.isChecked() else
-                             "Overnight uploading is off. Click a video below to upload it now.")
+                             "Overnight uploading is off. Upload all does the queue now, or click a video to upload just that one.")
+
+    def show_buttons(self):
+        """Pause, Cancel upload, Resume and Upload all, as things stand."""
+        busy, ready = self.worker is not None, self.folders_ready() and self.right_channel()
+        can_stop = bool(self.uploading and busy and not self.worker.stopped and not self.worker.final)
+        record = self.record(self.path)
+        for b in self.pause_btns:
+            b.setVisible(bool(self.uploading))
+            b.setEnabled(can_stop)
+        for b in self.cancel_btns:
+            b.setVisible(bool(self.uploading) or bool(record and not record.get("discard")))
+            b.setEnabled(can_stop if self.uploading else not busy)
+        for b in self.resume_btns:
+            b.setEnabled(not busy and ready)
+        for b in self.all_btns:
+            b.setText("Upload all" if not self.run else "Keep going" if self.run["stop"] else "Stop after this one")
+            b.setEnabled(bool(self.run) or bool((not busy or can_stop) and ready and self.waiting()))
 
     def closeEvent(self, e):
-        if self.worker and self.path and not self.link and self.first and QMessageBox.question(
-                self, APP_NAME, "An upload is running. Stop it and close?\n\nUploading the same file with the same "
-                "title later carries on from where it stopped.") != QMessageBox.Yes:
+        if self.uploading and self.worker and not self.worker.stopped and QMessageBox.question(
+                self, APP_NAME, "An upload is running. Pause it and close?\n\nIt will be under Paused on the Summary "
+                "page, and Resume carries on where it stopped.") != QMessageBox.Yes:
             e.ignore()
             return
+        self.tidy_timer.stop()
+        self.run = None
         if self.worker:
-            self.worker.stopped = True
+            self.worker.stop("close", force=True)
             self.worker.done.disconnect()
-            self.worker.wait(5000)
+            self.hide()
+            self.worker.wait(60000)  # out of sight; usually about a second
         self.pool.shutdown(wait=False, cancel_futures=True)
+        self.back.shutdown(wait=False, cancel_futures=True)
         self.check.close()  # cancels a wake test that hasn't finished
         win.keep_awake(False)
         log.add("Night Uploader closed." if not self.uploading else "Night Uploader closed during an upload.")

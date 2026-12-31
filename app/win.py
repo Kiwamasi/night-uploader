@@ -1,5 +1,6 @@
 """The Windows parts: scheduling a wake-up, sleeping, waking the screen and clicking."""
 import ctypes
+import msvcrt
 import os
 import re
 import subprocess
@@ -17,6 +18,21 @@ WAKE_TIMERS = "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d"  # power plan setting "Allo
 def _run(*args):
     return subprocess.run(args, capture_output=True, text=True, errors="replace",
                           creationflags=NO_WINDOW, timeout=30)
+
+
+# ---------------------------------------------------------------- files
+
+def open_unshared(path):
+    """Open a file for reading while nothing else can write to it. OSError if something already is."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    f = k.CreateFileW
+    f.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                  wintypes.HANDLE]
+    f.restype = wintypes.HANDLE
+    handle = f(str(path), 0x80000000, 0x1, None, 3, 0x08000000, None)  # read, others may read, must exist, in order
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY), "rb")
 
 
 # ---------------------------------------------------------------- scheduled task
