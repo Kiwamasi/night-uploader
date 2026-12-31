@@ -127,7 +127,7 @@ class Thumb(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.picture, self.badge = QPixmap(), ""
+        self.picture, self.badge, self.progress = QPixmap(), "", None  # progress: 0 to 1, None = no bar
         policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
@@ -141,6 +141,10 @@ class Thumb(QWidget):
 
     def sizeHint(self):
         return QSize(320, 180)
+
+    def set_progress(self, progress):
+        self.progress = progress
+        self.update()
 
     def set(self, picture=None, badge=None):
         if picture is not None:
@@ -179,27 +183,49 @@ class Thumb(QWidget):
             p.setPen(QColor("white"))
             p.setFont(font)
             p.drawText(box, Qt.AlignCenter, self.badge)
+        if self.progress is not None:
+            bar = QRectF(area.left(), area.bottom() - 5, area.width(), 5)
+            p.fillRect(bar, QColor(255, 255, 255, 90))
+            bar.setWidth(area.width() * min(1, max(0, self.progress)))
+            p.fillRect(bar, QColor(theme.RED))
 
 
 class Card(QWidget):
     """A video: picture, title (two lines at most) and a line or two of details."""
     clicked = Signal()
 
-    def __init__(self, title, details, tip=""):
+    def __init__(self, title, details, tip="", state="", controls=()):
         super().__init__()
-        self.title, self.words = title, f"{title} {details}".lower()  # what search looks through
+        self.title, self.about, self.resolution, self.state = title, details, "", state
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip(tip or title)
         self.thumb = Thumb()
         self.name = label("", "cardTitle", wrap=True)
         self.name.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        self.details = label(details, "dim", wrap=True)
+        self.details = label("", "dim", wrap=True)
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 8)
         box.setSpacing(6)
         box.addWidget(self.thumb)
         box.addWidget(self.name)
         box.addWidget(self.details)
+        if controls:
+            box.addLayout(row(*controls, None))
+        self.show_details()
+
+    def show_details(self):
+        first = f"{self.resolution}  ·  {self.about}" if self.resolution else self.about
+        self.details.setText(first + (f"\n{self.state}" if self.state else ""))
+        self.words = f"{self.title} {self.details.text()}".lower()  # what search looks through
+
+    def set_resolution(self, text):
+        self.resolution = text
+        self.show_details()
+
+    def set_state(self, text, progress=None):
+        self.state = text
+        self.thumb.set_progress(progress)
+        self.show_details()
 
     def set_width(self, w):
         self.setFixedWidth(w)
@@ -227,7 +253,7 @@ class ListRow(QWidget):
     """A video on one line: number, small picture, title and details."""
     clicked = Signal()
 
-    def __init__(self, number, title, details):
+    def __init__(self, number, title, details, controls=()):
         super().__init__()
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("Click to upload it now")
@@ -239,7 +265,8 @@ class ListRow(QWidget):
         text.setSpacing(2)
         text.addStretch()
         text.addWidget(name)
-        text.addWidget(label(details, "dim"))
+        self.about, self.details = details, label(details, "dim")
+        text.addWidget(self.details)
         text.addStretch()
         r = QHBoxLayout(self)
         r.setContentsMargins(0, 0, 0, 0)
@@ -249,6 +276,11 @@ class ListRow(QWidget):
         r.addWidget(position)
         r.addWidget(self.thumb)
         r.addLayout(text, 1)
+        for b in controls:
+            r.addWidget(b, 0, Qt.AlignVCenter)
+
+    def set_resolution(self, text):
+        self.details.setText(f"{text}  ·  {self.about}" if text else self.about)
 
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):

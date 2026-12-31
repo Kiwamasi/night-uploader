@@ -274,7 +274,7 @@ def video_status(video_id):
     return video_statuses([video_id]).get(video_id)
 
 
-def _delete_video(video_id):
+def delete_video(video_id):
     """Delete a video from the channel, and make sure it's gone."""
     for attempt in range(4):
         status, body = _call("DELETE", "videos", id=video_id)
@@ -314,7 +314,7 @@ def unfinished():
     """-> {path: {"path", "file", "title", "description", "size", "sent", "channel", "video", "discard", "expired"}}
 
     "video" is set once YouTube has all of it; "discard" if it was cancelled but isn't removed from YouTube yet;
-    "expired" if check() found that YouTube no longer knows it. The sessions' addresses are left out.
+    "expired" if check() found that YouTube no longer knows it though all of it was sent. The sessions' addresses are left out.
     """
     return {path: {"path": path, **{k: v for k, v in record.items() if k != "uri"}} for path, record in _read(SESSIONS).items()}
 
@@ -328,7 +328,11 @@ def finished(path):
 
 
 def check(path):
-    """Ask YouTube how a paused upload is, and note the answer -> "ready", "finished", "expired" or "" (none)"""
+    """Ask YouTube how a paused upload is, and note the answer -> "ready", "finished", "expired" or "" (none)
+
+    An expired one is forgotten, so its file is an ordinary one again. Only if all of it had been sent is it kept,
+    marked "expired": it may have become a video.
+    """
     record = _read(SESSIONS).get(key(path))
     if not record or record.get("discard"):
         return ""
@@ -338,6 +342,9 @@ def check(path):
     with _sessions_lock:
         if _read(SESSIONS).get(key(path), {}).get("uri") != record["uri"]:
             return ""  # it was started again meanwhile
+        if state == "gone" and record.get("sent", 0) < record["size"]:
+            finished(path)
+            return "expired"
         _note(path, **({"video": value, "sent": record["size"]} if state == "done" else
                        {"sent": value, "expired": False} if state == "open" else {"expired": True}))
     return {"done": "finished", "open": "ready", "gone": "expired"}[state]
@@ -445,7 +452,7 @@ def discard(path):
         if not video:
             raise Temporary("YouTube is still busy with that upload.")
     if video:
-        _delete_video(video)
+        delete_video(video)
     finished(path)
     return video, certain
 

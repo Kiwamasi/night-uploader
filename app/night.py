@@ -27,8 +27,10 @@ def schedule(on, at=""):
         hour, minute = map(int, at.split(":"))
         when = dt.datetime.now().replace(hour=hour, minute=minute, second=0, microsecond=0)
         win.create_wake_task(TASK, when, SCRIPT, "--night", daily=True)
+        if not win.task_exists(TASK):
+            raise RuntimeError("the wake-up isn't in Windows' Task Scheduler.")
     else:
-        win.delete_task(TASK)
+        win.remove_task(TASK)
 
 
 def why_not(settings):
@@ -79,8 +81,8 @@ class Night(QObject):
                 self.wind_down("It was time to finish before anything could be uploaded.")
             elif w.run:
                 w.run["stop"] = True
-                if w.uploading:
-                    w.worker.stop("pause")
+                if w.uploading and self.settings.value("pause_at_finish", True, type=bool):
+                    w.worker.stop("pause")  # else the one uploading is finished first
         elif self.phase == "start":
             self.get_going()
         elif self.phase == "run" and not (w.run or w.worker or w.removing):

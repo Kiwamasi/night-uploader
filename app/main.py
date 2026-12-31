@@ -5,6 +5,7 @@ import concurrent.futures
 import datetime as dt
 import html
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -16,8 +17,8 @@ from PySide6.QtCore import QSettings, QSize, Qt, QTime, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPainter, QPainterPath, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QStackedWidget, QTextEdit, QTimeEdit, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
+    QMessageBox, QPlainTextEdit, QProgressBar, QStackedWidget, QSystemTrayIcon, QTextEdit, QTimeEdit, QVBoxLayout, QWidget,
 )
 
 import files
@@ -33,12 +34,15 @@ from widgets import (
 )
 
 APP_NAME = "Night Uploader"
+STARTUP = "NightUploader"  # its name in Windows' list of start-up apps
 HISTORY = youtube.ROOT / "history.json"  # private; .gitignore covers it
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".m4v", ".ts", ".flv", ".avi", ".webm")
 PIPE = "NightUploader.App"  # how a second start reaches the window that's already open
 NEXT_SHOWN = 5  # videos listed under Up next
 RECENT = 120    # seconds a file must have been left alone before the queue uploads it by itself
 TIDY_EVERY = 10 * 60 * 1000  # ms between looking at how recent uploads are doing
+QUIET = 10      # seconds without a change before a growing file counts as finished
+FOLDER_EVERY = 3000  # ms between looks at the queue folder
 WATCHED = 7     # days an upload is looked at after it's done
 history_lock = threading.RLock()
 ASLEEP = "The PC must be asleep to be woken. It can't be woken if it's shut down."
@@ -86,21 +90,31 @@ def trouble(entry):
             "deleted": "No longer on YouTube"}.get(state, "")
 
 
+def resolution(stream):
+    """"1080p" for a widescreen video, else like "1080×1920"; "" if unknown"""
+    w, h = stream.get("width", 0), stream.get("height", 0)
+    if any(abs(int(d.get("rotation", 0))) % 180 == 90 for d in stream.get("side_data_list", ())):
+        w, h = h, w  # filmed upright
+    return "" if not w or not h else f"{h}p" if abs(w / h - 16 / 9) < .02 else f"{w}×{h}"
+
+
 def look_at(path):
-    """-> (length in seconds or 0, JPEG bytes or b"") for a video. Only reads it; needs ffmpeg on PATH."""
-    length, picture = 0.0, b""
+    """-> (length in seconds or 0, JPEG bytes or b"", resolution or "") for a video. Only reads it; needs ffmpeg."""
+    length, picture, res = 0.0, b"", ""
     try:
-        r = subprocess.run([shutil.which("ffprobe") or "ffprobe", "-v", "error", "-show_entries", "format=duration",
-                            "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=30,
-                           creationflags=win.NO_WINDOW)
-        length = float(r.stdout.strip() or 0)
+        r = subprocess.run([shutil.which("ffprobe") or "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "format=duration:stream=width,height:stream_side_data=rotation", "-of", "json", str(path)],
+                           capture_output=True, text=True, timeout=30, creationflags=win.NO_WINDOW)
+        found = json.loads(r.stdout or "{}")
+        res = resolution((found.get("streams") or [{}])[0])
+        length = float(found.get("format", {}).get("duration", 0))
         picture = subprocess.run(
             [shutil.which("ffmpeg") or "ffmpeg", "-v", "error", "-ss", f"{length * .1:.2f}", "-i", str(path),
              "-frames:v", "1", "-an", "-vf", "scale=640:-2", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"],
             capture_output=True, timeout=30, creationflags=win.NO_WINDOW).stdout
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
-    return length, picture
+    return length, picture, res
 
 
 def round_picture(data, size):
@@ -121,9 +135,10 @@ def round_picture(data, size):
 
 
 class Window(QMainWindow):
-    looked = Signal(str, float, bytes)  # path, length, picture
+    looked = Signal(str, float, bytes, str)  # path, length, picture, resolution
     removed = Signal(str, object)       # path, what remove() returned
     checked = Signal(object, object)    # video ids asked about, {id: status}
+    deleted = Signal(str, str)          # video id, what went wrong or ""
     health = Signal(object)             # {path of a paused upload: what check() said, or "failed"}
 
     def __init__(self):
@@ -137,23 +152,28 @@ class Window(QMainWindow):
         self.uploading = ""     # path of the video being uploaded
         self.setups = []        # the "choose your folders" boxes
         self.queue_files, self.next_rows, self.last_queue = [], {}, []
-        self.seen = {}  # path -> (length, QPixmap), so nothing is looked at twice
+        self.seen = {}  # path -> (length, QPixmap, resolution), so nothing is looked at twice
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
         self.looked.connect(self.on_looked)
         self.back = concurrent.futures.ThreadPoolExecutor(max_workers=1)  # small YouTube jobs beside an upload
         self.removed.connect(self.on_removed)
         self.checked.connect(self.on_checked)
         self.health.connect(self.on_health)
+        self.deleted.connect(self.on_deleted)
+        self.deleting, self.held_run = set(), ""  # videos being deleted; the held video a run stopped at
+        self.folder_seen, self.growing = None, set()
         self.paused_health = {}
+        self.tray, self.quitting = None, False
         self.run = None         # uploading the whole queue: {"stop", "failed", "done"}
         self.run_text = ""
+        self.upload_state = ("", None)  # shown on the Queue card: text, 0 to 1
         self.paused_run = ""    # the upload that was paused during such a run
         self.unfinished, self.paused_rows, self.resume_btns = youtube.unfinished(), [], []
         self.removing, self.told = set(), set()
 
         self.overnight = night.Night(self)
         self.schedule_timer = QTimer(self, interval=700, singleShot=True)  # typing a time changes it several times
-        self.schedule_timer.timeout.connect(self.set_schedule)
+        self.schedule_timer.timeout.connect(lambda: self.set_schedule())
 
         self.pages, self.nav = QStackedWidget(), QButtonGroup(self)
         root = QWidget()
@@ -185,11 +205,13 @@ class Window(QMainWindow):
         self.log_timer = QTimer(self, interval=1500)  # the PC check writes to the log from another process too
         self.log_timer.timeout.connect(self.show_log)
         self.log_timer.start()
+        self.folder_timer = QTimer(self, interval=FOLDER_EVERY)
+        self.folder_timer.timeout.connect(self.watch_folder)
+        self.folder_timer.start()
         self.tidy_timer = QTimer(self, interval=TIDY_EVERY)
         self.tidy_timer.timeout.connect(self.tidy)
         self.tidy_timer.start()
-        if self.night.isChecked():
-            self.set_schedule()  # in case the app's folder has moved
+        self.set_schedule()  # in case the app's folder has moved, or a wake-up was left behind
         if youtube.signed_in():
             self.check_account()
 
@@ -348,19 +370,15 @@ class Window(QMainWindow):
         return area
 
     def load_queue(self):
-        """List the queue folder and one level of folders inside it, whose names are shown as the game."""
-        folder, done = self.settings.value("queue", ""), self.folder("done")
+        """Show what's in the queue folder. The folder a video is in is shown as the game."""
+        folder = self.settings.value("queue", "")
         uploaded = {(e.get("path"), e.get("size")) for e in load_history()}
         self.unfinished, skipped = youtube.unfinished(), self.skipped()
-        files = []
+        files, others = [], 0
         try:
-            for p in (Path(folder).iterdir() if folder else ()):
-                if done and p.resolve() == done.resolve():
-                    continue  # a Done folder kept inside the queue folder isn't a game
-                for f in (p.iterdir() if p.is_dir() else (p,)):
-                    if f.suffix.lower() in VIDEO_EXTS and f.is_file():
-                        info = f.stat()
-                        files.append((getattr(info, "st_birthtime", info.st_ctime), info.st_size, f))
+            found, others = self.scan_folder()
+            files = [(made, size, f) for f, (made, size) in found.items()]
+            self.folder_seen = found
         except OSError as e:
             self.queue_empty.setText(f"Couldn't read the queue folder: {e.strerror or 'unknown problem'}.")
             log.problem(self.queue_empty.text())
@@ -370,16 +388,19 @@ class Window(QMainWindow):
         files.sort(key=lambda f: (f[0], f[2].name.lower()))
         cards, self.queue_cards, self.queue_files = [], {}, []
         for made, size, f in files:
-            game = f"{f.parent.name}  ·  " if f.parent != Path(folder) else ""
-            details = f"{game}{fmt_size(size)}  ·  {dt.datetime.fromtimestamp(made):%d %b %Y}"
+            details = self.file_details(f, made, size)
             record = self.record(f)
             sent = (str(f), size) in uploaded and not record
             if not sent:
                 self.queue_files.append((f, details))
             state = ("Already uploaded" if sent else self.paused_text(record) if record else
-                     "Cancelled. Upload all skips it." if str(f) in skipped else "")
-            card = Card(f.stem, details + (f"\n{state}" if state and str(f) != self.uploading else ""),
-                        f"{f.name}\nClick to upload it now")
+                     "Removed. Upload all skips it, click to upload it." if str(f) in skipped else
+                     "The queue pauses here" if str(f) in self.held() else "Waiting")
+            card = Card(f.stem, details, f"{f.name}\nClick to upload it now")
+            if str(f) == self.uploading:
+                card.set_state(self.upload_state[0] or "Starting…", self.upload_state[1])
+            else:
+                card.set_state(state, record["sent"] / record["size"] if record and not record.get("discard") else None)
             card.clicked.connect(lambda f=f: self.set_clip(f))
             self.queue_cards[str(f)] = card
             cards.append(card)
@@ -389,11 +410,72 @@ class Window(QMainWindow):
         self.queue_empty.setVisible(not files)
         n = len(files)
         self.queue_info.setText(f"{n} video{'s' if n != 1 else ''}  ·  {fmt_size(sum(f[1] for f in files))}" if n else "")
+        if others:
+            self.queue_info.setText(f"{self.queue_info.text()}  ·  {others} other file{'s' if others != 1 else ''}, not "
+                                    "video" if n else f"{others} other file{'s' if others != 1 else ''}, not video")
         if [f for f, _ in self.queue_files] != self.last_queue:
             self.last_queue = [f for f, _ in self.queue_files]
             log.add(f"Queue: {len(self.last_queue)} waiting to be uploaded.")
         self.show_next()
         self.refresh()
+
+    def scan_folder(self):
+        """-> ({video file: (made, size)}, how many other files), in the queue folder and every folder inside it"""
+        folder, done, found, others = self.settings.value("queue", ""), self.folder("done"), {}, 0
+        if not folder:
+            return found, others
+        os.scandir(folder).close()  # raises OSError if it can't be read; walk would just find nothing
+        for place, folders, names in os.walk(folder):
+            if done:  # a Done folder kept inside the queue folder isn't part of the queue
+                folders[:] = [d for d in folders if (Path(place) / d).resolve() != done.resolve()]
+            for name in names:
+                f = Path(place) / name
+                if f.suffix.lower() not in VIDEO_EXTS:
+                    others += name.lower() not in ("desktop.ini", "thumbs.db")
+                    continue
+                try:
+                    info = f.stat()
+                except OSError:  # it has just gone
+                    continue
+                found[f] = (getattr(info, "st_birthtime", info.st_ctime), info.st_size)
+        return found, others
+
+    def file_details(self, f, made, size):
+        inside = f.relative_to(self.settings.value("queue", "")).parts
+        game = f"{inside[0]}  ·  " if len(inside) > 1 else ""
+        return f"{game}{fmt_size(size)}  ·  {dt.datetime.fromtimestamp(made):%d %b %Y}"
+
+    def watch_folder(self):
+        """Keep the Queue page like the folder: files that come, go or grow."""
+        try:
+            found, _ = self.scan_folder()
+        except OSError:
+            if self.folder_seen:  # it was there a moment ago
+                self.load_queue()
+                self.folder_seen = None
+                self.refresh()
+            return
+        before, self.folder_seen = self.folder_seen, found
+        if before is None or found.keys() != before.keys():
+            self.load_queue()
+        for f, (made, size) in found.items():
+            path = str(f)
+            if before and f in before and before[f][1] != size:  # still being recorded or copied
+                self.growing.add(path)
+                if path in self.queue_cards:
+                    self.queue_cards[path].about = self.file_details(f, made, size)
+                    self.queue_cards[path].show_details()
+            elif path in self.growing and self.quiet(f):  # so its picture and length can be had now
+                self.growing.discard(path)
+                self.seen.pop(path, None)
+                self.load_queue()
+
+    @staticmethod
+    def quiet(f):
+        try:
+            return abs(time.time() - f.stat().st_mtime) > QUIET
+        except OSError:
+            return False
 
     def look(self, path):
         """Get a video's length and picture in the background."""
@@ -409,20 +491,25 @@ class Window(QMainWindow):
                 pass
         self.pool.submit(job)
 
-    def on_looked(self, path, length, data):
+    def on_looked(self, path, length, data, res):
         picture = QPixmap()
         picture.loadFromData(data)
-        self.seen[path] = (length, picture)
+        self.seen[path] = (length, picture, res)
         self.show_look(path)
 
     def show_look(self, path):
-        length, picture = self.seen[path]
-        thumbs = [c.thumb for c in (self.queue_cards.get(path),) if c]
-        thumbs += [c.thumb for c in self.history_cards if c.path == path]
-        if path in self.next_rows:
-            thumbs.append(self.next_rows[path].thumb)
+        length, picture, res = self.seen[path]
+        rows = [c for c in (self.queue_cards.get(path), self.next_rows.get(path)) if c]
+        rows += [c for c in self.history_cards if c.path == path]
+        for r in rows:
+            if res:
+                r.set_resolution(res)
+        thumbs = [r.thumb for r in rows]
         if self.path and str(self.path) == path:
             thumbs += [self.preview, self.now_thumb]
+            size = self.file_info.text().rpartition("  ·  ")[2]
+            self.file_info.setText(f"{res}  ·  {size}" if res else size)
+            self.now_info.setText(self.file_info.text())
         for t in thumbs:
             t.set(picture, fmt_length(length) if length else "")
 
@@ -469,7 +556,7 @@ class Window(QMainWindow):
         self.status = label("", wrap=True)
         self.upload_btn = button("Upload", self.upload_clicked, "primary")
         self.pause_btns = [button("Pause", self.pause_clicked) for _ in range(2)]  # here and on Summary
-        self.cancel_btns = [button("Cancel upload", self.cancel_clicked) for _ in range(2)]
+        self.cancel_btns = [button(text, self.cancel_clicked) for text in ("Cancel upload", "Remove")]
         self.details = QWidget()
         inside = QVBoxLayout(self.details)
         inside.setContentsMargins(0, 0, 0, 0)
@@ -510,6 +597,7 @@ class Window(QMainWindow):
         self.details.show()
         self.file_label.setText(path.name)
         self.file_info.setText(fmt_size(path.stat().st_size))
+        self.now_info.setText(self.file_info.text())
         self.title.setText(record["title"] if record else youtube.clean_title(path.stem))
         self.description.setPlainText(record["description"] if record else "")
         self.preview.set(QPixmap(), "")
@@ -544,6 +632,8 @@ class Window(QMainWindow):
             return
         size = path.stat().st_size
         self.skip(path, False)
+        self.hold(path, False)
+        self.upload_state = ("Starting…", None)
         job = self.upload_job(path, title, description, size)
         self.link, self.first = "", None
         self.bar.setValue(0)
@@ -638,7 +728,7 @@ class Window(QMainWindow):
         """How an unfinished upload is doing."""
         path = record["path"]
         if record.get("discard"):
-            return "Cancelled. Not removed from YouTube yet."
+            return "Removed. Not gone from YouTube yet."
         try:
             info = Path(path).stat()
             changed = record["file"][:2] != [info.st_size, info.st_mtime_ns]
@@ -649,8 +739,7 @@ class Window(QMainWindow):
         if record.get("video"):
             return "Uploaded, not checked yet"
         if record.get("expired"):
-            return ("Expired on YouTube, but it may have finished first. Look in YouTube Studio before resuming"
-                    if record["sent"] >= record["size"] else "Expired on YouTube. Resume starts it again from 0%")
+            return "Expired on YouTube, but it may have finished first. Look in YouTube Studio before resuming"
         return f"Paused at {record['sent'] * 100 // record['size']}%" + {
             "ready": "  ·  Checked, ready to resume", "failed": "  ·  Couldn't check it with YouTube"}.get(
                 self.paused_health.get(path), "")
@@ -666,6 +755,85 @@ class Window(QMainWindow):
     def skip(self, path, on):
         paths = [p for p in self.skipped() if p != str(path) and Path(p).is_file()]
         self.settings.setValue("cancelled", json.dumps(paths + [str(path)] if on else paths))
+
+    def held(self):
+        """Videos the queue pauses at when it gets to them."""
+        return json.loads(self.settings.value("held", "[]"))
+
+    def hold(self, path, on):
+        paths = [p for p in self.held() if p != str(path) and Path(p).is_file()]
+        self.settings.setValue("held", json.dumps(paths + [str(path)] if on else paths))
+
+    def hold_clicked(self, f, on):
+        """Pause or Resume on a video that isn't uploading yet."""
+        self.hold(f, on)
+        log.add(f"{f.name}: " + ("the queue will pause when it gets here." if on else "no longer paused."))
+        carry_on = not on and self.held_run == str(f)
+        if not on and self.held_run == str(f):
+            self.held_run = ""
+        self.load_queue()
+        if carry_on and not self.run and not self.worker:
+            self.all_clicked()
+
+    def remove_clicked(self, f):
+        """Remove on a video in Up next: from the queue, and from YouTube if part of it is there."""
+        if self.record(f):
+            self.cancel(youtube.key(f))
+            return
+        self.skip(f, True)
+        self.hold(f, False)
+        log.add(f"{f.name}: removed from the queue. The file stays where it is.")
+        self.load_queue()
+
+    def delete_clicked(self, entry):
+        """Remove on a video in History: delete it from the channel."""
+        if not self.right_channel():
+            self.history_note.setText("Sign in to your channel first.")
+            self.show_history()
+            return
+        unfinished = next((p for p, r in youtube.unfinished().items() if r.get("video") == entry["id"]), "")
+        if unfinished:  # it's still being checked and moved
+            self.cancel(self.uploading if self.uploading and youtube.key(self.uploading) == unfinished else unfinished)
+            return
+        if QMessageBox.question(
+                self, APP_NAME, f"Delete \"{entry['title']}\" from your YouTube channel?\n\nThis can't be undone. The file "
+                "on your PC isn't touched.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        video = entry["id"]
+        self.deleting.add(video)
+        self.history_note.setText("")
+        self.show_history()
+
+        def job():
+            try:
+                youtube.delete_video(video)
+                why = ""
+            except youtube.YouTubeError as e:
+                why = str(e)
+            except Exception as e:
+                why = f"Something went wrong ({type(e).__name__})."
+            try:
+                self.deleted.emit(video, why)
+            except RuntimeError:  # the window has gone
+                pass
+        self.back.submit(job)
+
+    def on_deleted(self, video, why):
+        self.deleting.discard(video)
+        entry = next((e for e in load_history() if e["id"] == video), None)
+        title = entry["title"] if entry else video
+        if why:
+            text = f"\"{title}\" couldn't be removed from YouTube: {why}"
+            log.problem(text)
+        else:
+            text = f"\"{title}\" was removed, and YouTube confirms it's gone."
+            log.add(text, log.OK)
+            if entry and entry.get("path") and self.folder("queue") and files.inside(entry["path"], self.folder("queue")):
+                self.skip(entry["path"], True)  # its file is still in the queue folder: don't upload it again
+            forget_history(video)
+        self.history_note.setText(text)
+        self.show_history()
+        self.load_queue()
 
     def pause_clicked(self):
         if self.uploading and self.worker.stop("pause"):
@@ -685,7 +853,7 @@ class Window(QMainWindow):
             worker.ask(True)  # so it can't finish while the question is open
         try:
             sure = QMessageBox.question(
-                self, APP_NAME, f"Cancel uploading {Path(path).name}?\n\nIt's removed from YouTube, and what has been "
+                self, APP_NAME, f"Remove {Path(path).name}?\n\nIt's taken off YouTube and out of the queue, and what has been "
                 "sent so far is lost. The file on your PC isn't touched.",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
             if sure and worker and self.worker is worker and worker.stop("cancel"):
@@ -791,6 +959,9 @@ class Window(QMainWindow):
                 continue  # asking could disturb it
             try:
                 found[path] = youtube.check(path)
+                if found[path] == "expired" and path not in youtube.unfinished():
+                    log.add(f"{Path(path).name}: the paused upload has expired on YouTube, so it's an ordinary video in "
+                            "the queue again.")
             except Exception:
                 found[path] = "failed"
         try:
@@ -863,7 +1034,7 @@ class Window(QMainWindow):
             self.show_next()
             self.show_buttons()
         elif not self.worker and self.right_channel() and self.folders_ready():
-            self.run, self.run_text = {"stop": False, "failed": set(), "done": 0}, ""
+            self.run, self.run_text, self.held_run = {"stop": False, "failed": set(), "done": 0}, "", ""
             log.add("Uploading the whole queue.")
             self.go("summary")
             self.step()
@@ -890,6 +1061,10 @@ class Window(QMainWindow):
             if recent:
                 busy += 1
                 continue
+            if str(f) in self.held():
+                self.held_run = str(f)
+                self.end_run(f"Paused at {f.stem}, as you asked. Resume it to carry on.")
+                return
             self.show_clip(f)
             self.begin()
             return
@@ -916,6 +1091,12 @@ class Window(QMainWindow):
     def say_upload(self, text):
         self.status.setText(text)
         self.now_status.setText(text)
+        if self.tray:
+            self.tray.setToolTip(f"{APP_NAME}\n{text}"[:120] if self.uploading else APP_NAME)
+        card = self.queue_cards.get(self.uploading)
+        if card:
+            self.upload_state = (text.split("  ·  ")[0], self.upload_state[1])
+            card.set_state(*self.upload_state)
 
     def on_progress(self, sent, size):
         now = time.monotonic()
@@ -925,6 +1106,7 @@ class Window(QMainWindow):
                 log.add(f"Carrying on an earlier upload from {fmt_size(sent)}.")
         for bar in (self.bar, self.now_bar):
             bar.setValue(int(sent / size * 1000))
+        self.upload_state = (self.upload_state[0], sent / size)
         text, took = f"Uploading {sent * 100 // size}%  ·  {fmt_size(sent)} of {fmt_size(size)}", now - self.first[0]
         if took > 3 and sent > self.first[1]:
             speed = (sent - self.first[1]) / took
@@ -976,6 +1158,8 @@ class Window(QMainWindow):
             if privacy else "Uploaded, but YouTube couldn't confirm its visibility. Check it in YouTube Studio.")
         if str(self.path) in self.seen:  # keep the picture for the file's new place
             self.seen[entry["path"]] = self.seen[str(self.path)]
+            entry["resolution"] = self.seen[str(self.path)][2]  # still shown if the file is deleted later
+            self.remember(entry)
 
     def copy_link(self):
         QApplication.clipboard().setText(self.link)
@@ -998,7 +1182,8 @@ class Window(QMainWindow):
         text = QVBoxLayout()
         text.setSpacing(12)
         text.addStretch()
-        for w in (self.now_title, self.now_bar, self.now_status):
+        self.now_info = label("", "dim")
+        for w in (self.now_title, self.now_info, self.now_bar, self.now_status):
             text.addWidget(w)
         text.addStretch()
         self.now_box = QWidget()
@@ -1021,6 +1206,8 @@ class Window(QMainWindow):
         box.addWidget(panel(row(label("Up next", "h2"), None, self.all_btns[1]), self.next_list, self.next_info))
 
         box.addWidget(label("History", "h2"))
+        self.history_note = label("", "dim", wrap=True)
+        box.addWidget(self.history_note)
         self.history_empty = label("Videos you upload with this app will show here.", "dim")
         self.history_grid, self.history_cards = CardGrid(), []
         box.addWidget(self.history_empty)
@@ -1038,7 +1225,16 @@ class Window(QMainWindow):
         self.next_rows = {}
         waiting = self.waiting()
         for i, (f, details) in enumerate(waiting[:NEXT_SHOWN]):
-            w = ListRow(i + 1, f.stem, details)
+            paused, held = self.record(f), str(f) in self.held()
+            controls = (
+                button("Resume", lambda f=f: self.resume(youtube.key(f))) if paused else
+                button("Resume" if held else "Pause", lambda f=f, on=not held: self.hold_clicked(f, on),
+                       tip="" if held else "The queue pauses when it gets to this video"),
+                button("Remove", lambda f=f: self.remove_clicked(f), tip="Take it out of the queue. The file stays."))
+            if paused:
+                controls[0].setEnabled(not self.worker)
+            state = self.paused_text(paused) if paused else "The queue pauses here" if held else ""
+            w = ListRow(i + 1, f.stem, details + (f"  ·  {state}" if state else ""), controls)
             w.clicked.connect(lambda f=f: self.set_clip(f))
             self.next_rows[str(f)] = w
             self.next_list.addWidget(w)
@@ -1072,12 +1268,12 @@ class Window(QMainWindow):
                 b.setEnabled(path not in self.removing)
                 r.addWidget(b)
             else:
-                r.addWidget(button("Cancel upload", lambda p=path: self.cancel(p)))
+                r.addWidget(button("Remove", lambda p=path: self.cancel(p)))
                 if here:
                     b = button("Resume", lambda p=path: self.resume(p), "primary")
                     self.resume_btns.append(b)
                     r.addWidget(b)
-            text = "Cancelled. Removing it from YouTube…" if path in self.removing else self.paused_text(record)
+            text = "Removing it from YouTube…" if path in self.removing else self.paused_text(record)
             w = setting(record["title"], f"{text}  ·  {fmt_size(record['size'])}" + (
                 "" if here or discard else "  ·  The file can't be found any more"), buttons)
             self.paused_rows.append(w)
@@ -1095,13 +1291,18 @@ class Window(QMainWindow):
             when = dt.datetime.fromisoformat(e["when"])
             state = trouble(e) or (e.get("privacy", "").capitalize() or "Visibility not confirmed") + (
                 "  ·  Processing" if e.get("state") == "uploaded" else "")
+            remove = button("Removing…" if e["id"] in self.deleting else "Remove", lambda e=e: self.delete_clicked(e),
+                            tip="Delete it from your YouTube channel. The file on your PC stays.")
+            remove.setEnabled(e["id"] not in self.deleting)
             card = Card(e["title"], f"{state}  ·  {fmt_size(e['size'])}\n{when:%d %b %Y, %H:%M}  ·  {e.get('channel', '')}",
-                        "Click to open it on YouTube")
+                        "Click to open it on YouTube", controls=(remove,))
             card.path = e.get("path", "")
+            card.set_resolution(e.get("resolution", ""))
             card.clicked.connect(lambda v=e["id"]: QDesktopServices.openUrl(QUrl(f"https://youtu.be/{v}")))
             self.history_cards.append(card)
         self.history_grid.set_cards(self.history_cards)
         self.history_empty.setVisible(not self.history_cards)
+        self.history_note.setVisible(bool(self.history_note.text()))
         for path in {c.path for c in self.history_cards}:
             if path in self.seen or Path(path).is_file():
                 self.look(path)
@@ -1137,6 +1338,12 @@ class Window(QMainWindow):
         self.wake_time.timeChanged.connect(lambda _t: self.schedule_timer.start())
         self.finish = self.combo("finish", (("queue", "When the queue is empty"), ("time", "At a set time")), "queue")
         self.finish_time = self.time("finish_time", "06:00")
+        self.finish_time.timeChanged.connect(  # typing a time means wanting it used
+            lambda _t: self.finish.setCurrentIndex(self.finish.findData("time")))
+        self.pause_finish = Switch(self.settings.value("pause_at_finish", True, type=bool))
+        self.pause_finish.clicked.connect(lambda: (
+            self.settings.setValue("pause_at_finish", self.pause_finish.isChecked()),
+            log.add(f"Schedule: pause at the finish time switched {'on' if self.pause_finish.isChecked() else 'off'}")))
         self.schedule_note = label("", "dim", wrap=True)
         when = panel(
             label("When", "h2"),
@@ -1144,14 +1351,14 @@ class Window(QMainWindow):
             self.schedule_note,
             setting("Wake at", ASLEEP + " If it's already on, that night is skipped.", self.wake_time),
             setting("Finish", "", self.finish),
-            setting("Finish by", "Only used with a set time. An upload that isn't done is paused, and carries on the "
-                    "next night.", self.finish_time),
+            setting("Finish by", "Type a time to finish by it. No new video starts after this.", self.finish_time),
+            setting("Pause at the finish time", "On: a video still uploading then is paused, and the PC goes to sleep. It "
+                    "carries on the next night, or starts again if YouTube has let it expire. Off: that video is finished "
+                    "first.", self.pause_finish),
             setting("If you use the PC during a run", "", self.combo(
                 "in_use", (("stay", "Keep uploading, don't sleep after"), ("sleep", "Sleep when done anyway")), "stay")))
         later = panel(
             row(label("Later", "h2"), label("Not used yet", "soon"), None),
-            setting("Shrink to 720p", "Video Cutter can already export 720p, so those files don't need it.",
-                    self.combo("shrink", (("needed", "Only videos above 720p"), ("never", "Never")), "needed")),
             setting("Originals after upload", "For now they always move to the Done folder.", self.combo(
                 "originals", (("keep", "Move to the Done folder"), ("recycle", "Send to the Recycle Bin")), "keep")),
             setting("Copyright claims", "", self.combo(
@@ -1178,10 +1385,10 @@ class Window(QMainWindow):
             log.add("Turned on \"Allow wake timers\" in the power plan.")
         self.settings.setValue("overnight", on)
         log.add(f"Schedule: overnight uploading switched {'on' if on else 'off'}")
-        self.set_schedule()
+        self.set_schedule(clicked=True)
 
-    def set_schedule(self):
-        """Make Windows' scheduled wake-up match the switch and the time."""
+    def set_schedule(self, clicked=False):
+        """Make Windows' scheduled wake-up match the switch and the time, and make sure that it does."""
         self.schedule_timer.stop()
         on, at = self.night.isChecked(), self.wake_time.text()
         try:
@@ -1190,10 +1397,17 @@ class Window(QMainWindow):
                 f"Windows will wake the PC every day at {at}. Put it to sleep, don't shut it down, and stay signed in to "
                 "Windows (locked is fine)." if on else "")
         except Exception as e:  # Windows' own words, which hold nothing private
-            log.problem(f"Couldn't schedule the overnight run: {e}")
-            self.schedule_note.setText(f"Windows refused to schedule it: {e}")
-            self.night.setChecked(False)
-            self.settings.setValue("overnight", False)
+            log.problem(f"Couldn't {'schedule' if on else 'remove'} the overnight wake-up: {e}")
+            if on or not clicked:
+                text = f"Windows refused to schedule it: {e}" if on else (
+                    f"This is off, but Windows still wakes the PC, because it refused to remove the wake-up: {e}")
+                self.night.setChecked(False)
+                self.settings.setValue("overnight", False)
+            else:  # the wake-up is still there, so the switch has to say so
+                text = f"Still on: Windows refused to remove the wake-up. {e}"
+                self.night.setChecked(True)
+                self.settings.setValue("overnight", True)
+            self.schedule_note.setText(text)
         self.refresh()
 
     def stay_clicked(self):
@@ -1298,6 +1512,13 @@ class Window(QMainWindow):
             line(),
             setting("Done folder", "Where recordings go once they're uploaded.",
                     button("Change", lambda: self.choose_folder("done"), icon="folder")), self.folder_labels["done"]))
+        self.startup = Switch(win.starts_with_windows(STARTUP))
+        self.startup.clicked.connect(self.startup_clicked)
+        self.startup_note = label("", "dim", wrap=True)
+        self.startup_note.hide()
+        box.addWidget(panel(label("Startup", "h2"), setting(
+            "Start with Windows", "Opens in the tray, by the clock, when you sign in to Windows.", self.startup),
+            self.startup_note))
         box.addWidget(panel(label("About", "h2"), label(
             "Night Uploader is a personal project in development. It isn't affiliated with or endorsed by YouTube or "
             "Google.", "dim", wrap=True), row(
@@ -1307,6 +1528,54 @@ class Window(QMainWindow):
                 QUrl("https://myaccount.google.com/permissions")), "link", "open"), None)))
         box.addStretch()
         return area
+
+    def startup_clicked(self):
+        on = self.startup.isChecked()
+        try:
+            win.start_with_windows(STARTUP, on, night.SCRIPT, "--tray")
+            log.add(f"Start with Windows switched {'on' if on else 'off'}.")
+        except OSError as e:
+            self.startup.setChecked(not on)
+            self.startup_note.setText(f"Windows didn't allow it: {e.strerror or e}.")
+            log.problem(f"Couldn't change starting with Windows: {e.strerror or e}")
+        self.startup_note.setVisible(bool(self.startup_note.text()) and self.startup.isChecked() != on)
+
+    # ------------------------------------------------------------ tray
+    def use_tray(self):
+        """From here on, closing the window only hides it; Quit in the tray's menu closes the app."""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        QApplication.setQuitOnLastWindowClosed(False)
+        self.tray_menu = QMenu()
+        self.tray_menu.addAction("Open", self.bring_up)
+        self.tray_menu.addAction("Quit", self.quit)
+        self.tray = QSystemTrayIcon(QApplication.windowIcon(), self)
+        self.tray.setToolTip(APP_NAME)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(lambda why: self.bring_up() if why in (
+            QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick) else None)
+        self.tray.messageClicked.connect(self.bring_up)
+        self.tray.show()
+
+    def bring_up(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def quit(self):
+        if self.uploading:
+            self.bring_up()  # so the question it asks isn't behind something
+        self.quitting = True
+        if not self.close():
+            self.quitting = False
+
+    def windows_ending(self, _manager=None):
+        """Windows is shutting down or signing out: pause and close without asking."""
+        self.quitting = True
+        if self.worker:
+            self.worker.stop("close", force=True)
+        self.close()
 
     def sign_in(self):
         if self.worker:
@@ -1355,6 +1624,8 @@ class Window(QMainWindow):
             self.worker.deleteLater()
             uploading = self.uploading
             self.worker, self.uploading = None, ""
+            if self.tray:
+                self.tray.setToolTip(APP_NAME)
             self.stay_awake()
             if error:
                 says("Cancelled." if error == "cancelled" else error)
@@ -1423,7 +1694,6 @@ class Window(QMainWindow):
         if not self.channel:
             self.avatar.setIcon(theme.icon("person", theme.TEXT, 32))
             self.big_avatar.setPixmap(theme.icon("person", theme.DIM, 64).pixmap(64, 64))
-        self.finish_time.setEnabled(self.finish.currentData() == "time")
         end = f"by {self.finish_time.text()}" if self.finish.currentData() == "time" else "once the queue is empty"
         self.tonight.setText("Choose your Queue and Done folders first." if not ready else 
                              "Confirm your channel first, or nothing will be uploaded." if self.night.isChecked() and not self.settings.value("channel_id", "") else
@@ -1449,12 +1719,21 @@ class Window(QMainWindow):
             b.setEnabled(bool(self.run) or bool((not busy or can_stop) and ready and self.waiting()))
 
     def closeEvent(self, e):
+        if self.tray and not self.quitting:
+            e.ignore()
+            self.hide()
+            if not self.settings.value("tray_told", False, type=bool):
+                self.settings.setValue("tray_told", True)
+                self.tray.showMessage(APP_NAME, "Still running here. To close it completely, right-click this icon and "
+                                      "choose Quit.")
+            return
         if self.uploading and self.worker and not self.worker.stopped and QMessageBox.question(
                 self, APP_NAME, "An upload is running. Pause it and close?\n\nIt will be under Paused on the Summary "
                 "page, and Resume carries on where it stopped.") != QMessageBox.Yes:
             e.ignore()
             return
         self.tidy_timer.stop()
+        self.folder_timer.stop()
         self.overnight.timer.stop()
         self.overnight.phase = ""
         if self.schedule_timer.isActive():
@@ -1471,41 +1750,49 @@ class Window(QMainWindow):
         win.keep_awake(False)
         log.add("Night Uploader closed." if not self.uploading else "Night Uploader closed during an upload.")
         e.accept()
+        if self.tray:
+            self.tray.hide()
+            QApplication.quit()
 
 
 def reach_open_window(message):
-    """Pass message to the app if it's already open -> whether it was."""
-    pipe = QLocalSocket()
-    pipe.connectToServer(PIPE)
-    if not pipe.waitForConnected(1000):
-        return False
-    pipe.write(message)
-    pipe.waitForBytesWritten(1000)
-    pipe.waitForDisconnected(3000)
-    return True
+    """Pass message to the app if it's already open -> whether it confirmed getting it."""
+    for _attempt in range(3):
+        pipe = QLocalSocket()
+        pipe.connectToServer(PIPE)
+        if not pipe.waitForConnected(1000):
+            return False
+        pipe.write(message + b"\n")
+        pipe.flush()
+        if pipe.waitForReadyRead(5000) and bytes(pipe.readAll()).startswith(b"ok"):
+            return True
+        pipe.abort()
+    return False
 
 
 def listen(window):
     server = QLocalServer(window)
     server.setSocketOptions(QLocalServer.UserAccessOption)
 
-    def heard():
-        pipe = server.nextPendingConnection()
+    def act(message):
+        if message == "night":
+            window.overnight.start()
+        elif message == "show":
+            window.bring_up()
 
-        def read():
-            message = bytes(pipe.readAll())
-            pipe.disconnectFromServer()
-            if message == b"night":
-                window.overnight.start()
-            else:
-                window.setWindowState(window.windowState() & ~Qt.WindowMinimized)
-                window.show()
-                window.raise_()
-                window.activateWindow()
-        pipe.readyRead.connect(read)
-        pipe.disconnected.connect(pipe.deleteLater)
-        if pipe.bytesAvailable():
-            read()
+    def heard():
+        while pipe := server.nextPendingConnection():
+            pipe.setParent(server)
+
+            def read(pipe=pipe):
+                while pipe.canReadLine():
+                    message = bytes(pipe.readLine()).decode(errors="replace").strip()
+                    pipe.write(b"ok\n")
+                    pipe.flush()
+                    QTimer.singleShot(0, lambda m=message: act(m))
+            pipe.readyRead.connect(read)
+            pipe.disconnected.connect(pipe.deleteLater)
+            read()  # it may have arrived already
     server.newConnection.connect(heard)
     server.listen(PIPE)
     return server
@@ -1517,8 +1804,8 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("NightUploader.App")
     sys.excepthook = log.crash
     app = QApplication(sys.argv)
-    at_night = "--night" in sys.argv
-    if reach_open_window(b"night" if at_night else b"show"):
+    at_night, in_tray = "--night" in sys.argv, "--tray" in sys.argv
+    if reach_open_window(b"night" if at_night else b"nothing" if in_tray else b"show"):
         return
     if at_night:
         why = night.why_not(QSettings("NightUploader", "NightUploader"))
@@ -1528,7 +1815,12 @@ def main():
     theme.apply(app)
     window = Window()
     listen(window)
-    window.show()
+    window.use_tray()
+    app.commitDataRequest.connect(window.windows_ending)
+    if win.starts_with_windows(STARTUP):
+        win.start_with_windows(STARTUP, True, night.SCRIPT, "--tray")  # in case the app's folder has moved
+    if not in_tray or not window.tray:
+        window.show()
     if at_night:
         window.overnight.start()
     app.exec()

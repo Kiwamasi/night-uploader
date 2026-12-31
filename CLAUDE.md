@@ -1,7 +1,7 @@
 # Night Uploader
 
 A Windows app that archives the user's own gameplay to their own YouTube channel overnight. In development:
-uploading, the overnight run and the wake test are built; shrinking, playlists and automatic titles aren't.
+uploading, the overnight run and the wake test are built; playlists and automatic titles aren't.
 
 ## Rules
 
@@ -14,12 +14,12 @@ uploading, the overnight run and the wake test are built; shrinking, playlists a
   state files or videos. Resumable-upload session URIs count as secrets too. Keep private details out of this file.
 - `..\Video Cutter` is a separate project: read only.
 
-## Planned behaviour (built, except shrinking and playlists in step 4)
+## Planned behaviour (built, except playlists in step 4)
 
 1. The user sets a wake time. Task Scheduler wakes the PC from sleep.
 2. If the PC was already on, assume it's in use and skip tonight.
 3. Check a queue folder. If it's empty, go back to sleep.
-4. For each video: shrink to 720p with ffmpeg, upload as **unlisted**, add it to that game's playlist, move the
+4. For each video (Video Cutter does any shrinking, not this app): upload as **unlisted**, add it to that game's playlist, move the
    original out of the queue.
 5. Sleep when done, unless the user has started using the PC (their choice on the Schedule page).
 
@@ -27,7 +27,7 @@ Titles are automatic (game, date, part). The home upload speed is the bottleneck
 
 ## Stack
 
-Python 3.10+, PySide6, ffmpeg + ffprobe on PATH (ffmpeg isn't used yet). Dark Qt Fusion style matching Video Cutter,
+Python 3.10+, PySide6, ffmpeg + ffprobe on PATH (only for pictures, lengths and resolutions). Dark Qt Fusion style matching Video Cutter,
 which makes the recordings. Its exports are lossless and large by default; it can also export 1080p or 720p.
 
 ## Layout
@@ -42,12 +42,16 @@ which makes the recordings. Its exports are lossless and large by default; it ca
   Log and Settings in the sidebar; Upload opens from a queue card or the top bar. Choices for unbuilt features are saved in QSettings and labelled "Not used yet". Uploading and the schedule stay off until
   a Queue and a Done folder are both chosen (`folders_ready`). Subfolders of the queue folder count as games. Uploads are off until the user confirms the
   channel (`right_channel`), and `youtube.upload` checks it again with YouTube each time.
+- The Queue page shows the queue folder itself: `watch_folder` looks every 3 seconds, `scan_folder` goes through every
+  folder inside, except Done.
 - `app/night.py`: the overnight run. Windows' daily task "Night Uploader" starts `Night Uploader.pyw --night`; `main()`
-  passes that on to the window if one is already open (`QLocalServer`), else opens one. `why_not` skips the night unless
+  passes that on to the window if one is already open (`QLocalServer`, which has to confirm it), else opens one. `why_not` skips the night unless
   the PC woke within `JUST_WOKE` seconds (`win.since_wake`). `Night` then waits for the network, starts the window's own
   queue run, and sleeps the PC after a countdown unless someone is there (`win.idle`).
 - `app/theme.py`: colours, style sheet, icons (Windows' icon font), logo. YouTube-like, but never YouTube's or
   Google's logos. `app/widgets.py`: cards, card grid, switches, setting rows.
+- Closing the window hides it in the tray (`Window.use_tray`, only set up by `main()`); Quit really closes. "Start with
+  Windows" is an entry in the user's `Run` registry key that starts the app with `--tray`.
 - `tools/make_icon.py` writes `app/icon.ico` from `theme.draw_logo`; run it after changing the drawing.
   `tools/create_shortcut.ps1` makes the Windows shortcut (gitignored).
 - `app/files.py`: `move_to_done`. After an upload from the queue is confirmed unlisted, its file moves to the same
@@ -75,14 +79,19 @@ which makes the recordings. Its exports are lossless and large by default; it ca
 - Error types decide what the queue run does: `FileProblem` skips that file, anything else (`Temporary` after its
   retries, `LimitReached`, `SignInNeeded`, wrong channel) ends the run and leaves the rest queued. So does a video that
   isn't confirmed unlisted.
-- The run (`Window.all_clicked`, `step`) skips files changed in the last 2 minutes and ones the user cancelled.
+- The run (`Window.all_clicked`, `step`) skips files changed in the last 2 minutes and ones the user removed
+  (`skipped`), and pauses when it reaches one the user paused (`held`). Both are lists of paths in QSettings.
+- Remove never deletes a file on the PC. In History it deletes the video from the channel, after asking.
 - YouTube can fail or reject a video after accepting it, so `tidy` re-checks the last 7 days' uploads.
 - `tidy` also asks YouTube about paused uploads (`youtube.check`): ready, finished or expired. Never ask about the one
-  that's being sent. One that expired after everything was sent may have become a video, so the queue run leaves it.
+  that's being sent. An expired one is forgotten, so its file is an ordinary one in the queue again. If everything
+  had been sent it may have become a video, so that one is kept, marked, and left alone by the queue run.
 
 ## Windows notes
 
 - The wake task runs once, only while the user is logged in (`InteractiveToken`), and is not run late if missed.
+- `Window.set_schedule` makes the overnight task match the switch, at start too, and checks that it does
+  (`task_exists`, `remove_task`). Tests must never touch the real task: stub these.
 - `create_wake_task(daily=True)` makes the overnight task: every day, no time limit. The wake test's runs once and is
   stopped after 10 minutes.
 - `sleep_pc()` returns only after the PC wakes again (False if Windows refused).
@@ -132,6 +141,5 @@ Pass = the link opens in a private browser window. Don't build the full app unti
 
 - Latest finish time (e.g. 6am), or run until the queue is empty?
 - If they start using the PC mid-upload, skip the sleep at the end?
-- Shrink during the day or overnight?
 - Keep or delete originals after upload?
 - What to do with copyright-claimed videos?

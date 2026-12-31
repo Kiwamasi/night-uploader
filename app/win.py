@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import winreg
 from ctypes import wintypes
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -33,6 +34,37 @@ def open_unshared(path):
     if handle == wintypes.HANDLE(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     return os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY), "rb")
+
+
+# ---------------------------------------------------------------- starting with Windows
+
+RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def python():
+    """Python without a console window."""
+    exe = Path(sys.executable)
+    return exe.with_name("pythonw.exe") if exe.with_name("pythonw.exe").exists() else exe
+
+
+def starts_with_windows(name):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN) as k:
+            return bool(winreg.QueryValueEx(k, name)[0])
+    except OSError:
+        return False
+
+
+def start_with_windows(name, on, script="", *args):
+    """Add script to what Windows starts when this user signs in, or take it out."""
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN) as k:
+        if on:
+            winreg.SetValueEx(k, name, 0, winreg.REG_SZ, subprocess.list2cmdline([str(python()), str(script), *args]))
+        else:
+            try:
+                winreg.DeleteValue(k, name)
+            except FileNotFoundError:
+                pass
 
 
 # ---------------------------------------------------------------- scheduled task
@@ -74,11 +106,8 @@ def task_xml(when, exe, arguments, user, folder, daily=False):
 
 
 def create_wake_task(name, when, script, *args, daily=False):
-    exe = Path(sys.executable)
-    if exe.with_name("pythonw.exe").exists():
-        exe = exe.with_name("pythonw.exe")
     user = f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
-    xml = task_xml(when, str(exe), subprocess.list2cmdline([str(script), *args]), user, str(Path(script).parent),
+    xml = task_xml(when, str(python()), subprocess.list2cmdline([str(script), *args]), user, str(Path(script).parent),
                    daily)
     fd, path = tempfile.mkstemp(suffix=".xml")
     os.close(fd)
@@ -92,7 +121,19 @@ def create_wake_task(name, when, script, *args, daily=False):
 
 
 def delete_task(name):
-    _run("schtasks", "/Delete", "/TN", name, "/F")
+    return _run("schtasks", "/Delete", "/TN", name, "/F")
+
+
+def task_exists(name):
+    return _run("schtasks", "/Query", "/TN", name).returncode == 0
+
+
+def remove_task(name):
+    """Delete a task and make sure it's gone. RuntimeError if it isn't."""
+    if task_exists(name):
+        r = delete_task(name)
+        if task_exists(name):
+            raise RuntimeError((r.stderr or r.stdout).strip() or "Windows kept the scheduled task.")
 
 
 # ---------------------------------------------------------------- power
