@@ -1,6 +1,6 @@
 """Building blocks for the window: video cards, the card grid, switches, setting rows."""
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QTimeEdit,
     QVBoxLayout, QWidget,
@@ -143,6 +143,7 @@ class Thumb(QWidget):
     def __init__(self):
         super().__init__()
         self.picture, self.badge, self.progress = QPixmap(), "", None  # progress: 0 to 1, None = no bar
+        self.mark = ""  # shown in a blue corner, with a blue frame: the picture is picked
         policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
@@ -160,6 +161,11 @@ class Thumb(QWidget):
     def set_progress(self, progress):
         self.progress = progress
         self.update()
+
+    def set_mark(self, text):
+        if text != self.mark:
+            self.mark = text
+            self.update()
 
     def set(self, picture=None, badge=None):
         if picture is not None:
@@ -198,6 +204,20 @@ class Thumb(QWidget):
             p.setPen(QColor("white"))
             p.setFont(font)
             p.drawText(box, Qt.AlignCenter, self.badge)
+        if self.mark:
+            p.setPen(QPen(QColor(theme.BLUE), 8))  # half of it is cut off by the rounded corners
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(area, 12, 12)
+            font = QFont("Segoe UI")
+            font.setPixelSize(15)
+            font.setBold(True)
+            box = QRectF(area.left(), area.top(), QFontMetrics(font).horizontalAdvance(self.mark) + 24, 30)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(theme.BLUE))
+            p.drawRoundedRect(box, 6, 6)
+            p.setPen(QColor(theme.BG))
+            p.setFont(font)
+            p.drawText(box, Qt.AlignCenter, self.mark)
         if self.progress is not None:
             bar = QRectF(area.left(), area.bottom() - 5, area.width(), 5)
             p.fillRect(bar, QColor(255, 255, 255, 90))

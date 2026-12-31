@@ -8,6 +8,7 @@ import http.client
 import http.server
 import json
 import mimetypes
+import re
 import secrets
 import select
 import threading
@@ -27,6 +28,7 @@ AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://www.googleapis.com/youtube/v3"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+THUMB_URL = "https://youtube.googleapis.com/upload/youtube/v3/thumbnails/set"
 SCOPE = "https://www.googleapis.com/auth/youtube"  # uploads and playlists
 
 SIGN_IN_WAIT = 300   # seconds to finish signing in
@@ -41,12 +43,13 @@ HINTS = {
                            "(APIs & Services > Library).",
     "youtubeSignupRequired": "This Google account has no YouTube channel.",
     "uploadLimitExceeded": "The channel has reached YouTube's daily upload limit. Try again tomorrow.",
+    "uploadRateLimitExceeded": "The channel has reached YouTube's daily limit for custom thumbnails. Try again tomorrow.",
     "quotaExceeded": "The project's daily YouTube quota is used up. It resets at midnight Pacific Time.",
 }
 
 
 TEMPORARY = ("backendError", "internalError", "rateLimitExceeded", "userRateLimitExceeded")
-LIMITS = ("uploadLimitExceeded", "quotaExceeded", "dailyLimitExceeded")
+LIMITS = ("uploadLimitExceeded", "uploadRateLimitExceeded", "quotaExceeded", "dailyLimitExceeded")
 ABOUT_THE_FILE = ("invalidTitle", "invalidDescription", "invalidFilename", "invalidVideoMetadata")
 
 
@@ -220,15 +223,20 @@ def access_token(renew=False):
         return token["access_token"]
 
 
-def _call(method, what, **query):
+def _request(method, url, query, data=None, kind="application/json"):
     """-> (status, body)"""
-    url = f"{API}/{what}?{urllib.parse.urlencode(query)}"
+    url = f"{url}?{urllib.parse.urlencode(query)}"
+    headers = {"Content-Type": kind} if data is not None else {}
     for renew in (False, True):
         status, _, body = _send(urllib.request.Request(
-            url, headers={"Authorization": f"Bearer {access_token(renew)}"}, method=method))
+            url, data, {"Authorization": f"Bearer {access_token(renew)}", **headers}, method=method))
         if status != 401:
             break
     return status, body
+
+
+def _call(method, what, **query):
+    return _request(method, f"{API}/{what}", query)
 
 
 def _get(what, **query):
@@ -250,9 +258,9 @@ def channel():
 
 
 def picture(url):
-    """A channel picture's bytes, or b"" if it can't be had."""
+    """A channel or video picture's bytes, or b"" if it can't be had."""
     host = urllib.parse.urlsplit(url).hostname or ""
-    if not url.startswith("https://") or not host.endswith((".ggpht.com", ".googleusercontent.com")):
+    if not url.startswith("https://") or not host.endswith((".ggpht.com", ".googleusercontent.com", ".ytimg.com")):
         return b""
     try:
         status, _, body = _send(urllib.request.Request(url))
@@ -289,6 +297,91 @@ def delete_video(video_id):
             return
         time.sleep(2)
     raise Temporary("YouTube hasn't confirmed that the video is gone yet.")
+
+
+# ---------------------------------------------------------------- videos already on the channel
+
+def _seconds(text):
+    """"PT1H2M3S" -> 3723"""
+    found = re.fullmatch(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", text or "")
+    d, h, m, s = (int(x or 0) for x in found.groups()) if found else (0, 0, 0, 0)
+    return ((d * 24 + h) * 60 + m) * 60 + s
+
+
+def _channel_videos(part, cancelled):
+    """Every video on the channel, with the given parts"""
+    channels = _get("channels", part="contentDetails", mine="true").get("items")
+    if not channels:
+        raise YouTubeError(HINTS["youtubeSignupRequired"])
+    playlist, page, ids, videos = channels[0]["contentDetails"]["relatedPlaylists"]["uploads"], "", [], []
+    while page is not None:
+        if cancelled():
+            raise Cancelled
+        status, body = _call("GET", "playlistItems", part="contentDetails", playlistId=playlist, maxResults=50,
+                             **({"pageToken": page} if page else {}))
+        if status == 404:
+            break  # nothing has been uploaded yet
+        if status != 200:
+            raise _error(status, body)
+        reply = json.loads(body)
+        ids += [i["contentDetails"]["videoId"] for i in reply.get("items", [])]
+        page = reply.get("nextPageToken")
+    ids = list(dict.fromkeys(ids))
+    for i in range(0, len(ids), 50):
+        if cancelled():
+            raise Cancelled
+        videos += _get("videos", part=part, id=",".join(ids[i:i + 50]), maxResults=50).get("items", [])
+    return videos
+
+
+def uploads(cancelled=lambda: False):
+    """Every video on the channel, newest first: [{"id", "title", "published", "privacy", "seconds", "picture"}]"""
+    videos = []
+    for v in _channel_videos("snippet,status,contentDetails", cancelled):
+        pictures = v["snippet"].get("thumbnails", {})
+        videos.append({"id": v["id"], "title": v["snippet"]["title"], "published": v["snippet"]["publishedAt"],
+                       "privacy": v["status"].get("privacyStatus", ""),
+                       "seconds": _seconds(v.get("contentDetails", {}).get("duration")),
+                       "picture": (pictures.get("medium") or pictures.get("default") or {}).get("url", "")})
+    return sorted(videos, key=lambda v: v["published"], reverse=True)
+
+
+def file_sizes(cancelled=lambda: False):
+    """[(lines, bytes, seconds)] of the files uploaded to the channel. YouTube doesn't have it for every video."""
+    found = []
+    for v in _channel_videos("fileDetails", cancelled):
+        file = v.get("fileDetails", {})
+        stream = (file.get("videoStreams") or [{}])[0]
+        lines = min(stream.get("widthPixels", 0), stream.get("heightPixels", 0))  # an upright 1080x1920 is 1080p too
+        if lines and file.get("fileSize"):
+            found.append((lines, int(file["fileSize"]), int(file.get("durationMs", 0)) / 1000))
+    return found
+
+
+def set_title(video_id, title, expected):
+    """Change a video's title, and nothing else. Refuses if the title isn't `expected` any more."""
+    items = _get("videos", part="snippet", id=video_id).get("items")
+    if not items:
+        raise YouTubeError("It isn't on YouTube any more.")
+    snippet = items[0]["snippet"]
+    if snippet["title"] == title:
+        return
+    if snippet["title"] != expected:
+        raise YouTubeError("Its title was changed on YouTube since the list was loaded. Refresh first.")
+    # YouTube clears whatever is left out, so send back everything that can be set
+    kept = {k: snippet[k] for k in ("description", "tags", "categoryId", "defaultLanguage", "defaultAudioLanguage")
+            if k in snippet}
+    status, body = _request("PUT", f"{API}/videos", {"part": "snippet"},
+                            json.dumps({"id": video_id, "snippet": {**kept, "title": title}}).encode())
+    if status != 200:
+        raise _error(status, body)
+
+
+def set_thumbnail(video_id, data, kind):
+    """Give a video its own thumbnail. kind is "image/jpeg" or "image/png"."""
+    status, body = _request("POST", THUMB_URL, {"videoId": video_id, "uploadType": "media"}, data, kind)
+    if status != 200:
+        raise _error(status, body)
 
 
 # ---------------------------------------------------------------- unfinished uploads

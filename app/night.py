@@ -1,4 +1,5 @@
-"""The overnight run: Windows wakes the PC and starts the app with --night; it uploads the queue, then sleeps again.
+"""The overnight run: Windows wakes the PC and starts the app with --night; it uploads the queue, then sleeps
+again or shuts down.
 
 Night follows the run from the window's side; the uploading itself is the window's own queue run.
 """
@@ -18,7 +19,7 @@ JUST_WOKE = 120       # seconds; longer ago than this means the PC was already o
 SIGN_IN_TRIES = 600   # seconds to wait for the network after waking
 SIGN_IN_EVERY = 15
 GRACE = 10            # seconds after the start in which a nudged mouse doesn't count as someone being there
-COUNTDOWN = 30        # seconds' warning before sleeping
+COUNTDOWN = 30        # seconds' warning before sleeping or shutting down
 
 
 def schedule(on, at=""):
@@ -131,11 +132,19 @@ class Night(QObject):
             log.add("Overnight run: over. The PC stays on, because you're using it.")
         elif self.left() <= 0:
             self.end()
+            if self.shuts_down():
+                log.add("Overnight run: over. Shutting the PC down.")
+                if not win.shut_down():
+                    log.problem("Windows refused to shut the PC down.")
+                return
             log.add("Overnight run: over. Going back to sleep.")
             if win.sleep_pc():  # returns once the PC is awake again
                 log.add("The PC is awake again.")
             else:
                 log.problem("Windows refused to put the PC to sleep.")
+
+    def shuts_down(self):
+        return self.settings.value("after", "sleep") == "off"
 
     def left(self):
         return COUNTDOWN - (time.monotonic() - self.sleep_from)
@@ -148,9 +157,10 @@ class Night(QObject):
 
     def status(self):
         if self.phase == "sleep":
-            return f"{self.text} Going to sleep in {max(0, self.left()):.0f} s."
+            return f"{self.text} {'Shutting down' if self.shuts_down() else 'Going to sleep'} in {max(0, self.left()):.0f} s."
         if self.phase:
             return ("Waiting for the network…" if self.phase == "start" else "Uploading the queue.") + (
-                " The PC stays on afterwards." if self.stay else " The PC goes back to sleep afterwards.")
+                " The PC stays on afterwards." if self.stay else " The PC shuts down afterwards." if self.shuts_down()
+                else " The PC goes back to sleep afterwards.")
         last = self.settings.value("last_night", "")
         return f"Last run: {last}" if last else ""

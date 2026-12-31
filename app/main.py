@@ -29,7 +29,10 @@ import theme
 import wake_test
 import win
 import youtube
+from files import made_on, upload_order
+from speed import Speed
 from upload_test import Worker, fmt_left, fmt_size
+from videos import Videos
 from widgets import (
     Card, CardGrid, Dropdown, DropArea, ListRow, Switch, Thumb, TimeBox, button, label, line, panel, row,
     scroll_page, setting,
@@ -151,6 +154,7 @@ class Window(QMainWindow):
         self.settings = QSettings("NightUploader", "NightUploader")
         self.worker = self.path = self.first = None
         self.channel, self.link = None, ""
+        self.speed_seen = None  # (bytes, seconds) of the upload so far
         self.uploading = ""     # path of the video being uploaded
         self.setups = []        # the "choose your folders" boxes
         self.queue_files, self.next_rows, self.last_queue = [], {}, []
@@ -192,8 +196,9 @@ class Window(QMainWindow):
         outer.addLayout(body, 1)
         self.page = {}
         for key, build in (("queue", self.queue_page), ("upload", self.upload_page), ("summary", self.summary_page),
+                           ("videos", self.videos_page),
                            ("schedule", self.schedule_page), ("check", self.check_page),
-                           ("log", self.log_page),
+                           ("speed", self.speed_page), ("log", self.log_page),
                            ("settings", self.settings_page)):
             self.page[key] = build()
             self.pages.addWidget(self.page[key])
@@ -252,9 +257,10 @@ class Window(QMainWindow):
         box.setSpacing(2)
         self.nav_buttons = {}
         for i, (key, text, icon) in enumerate((
-                ("queue", "Queue", "home"), ("summary", "Summary", "summary"), ("schedule", "Schedule", "moon"),
-                ("check", "PC check", "power"), ("log", "Log", "log"), ("settings", "Settings", "settings"))):
-            if i in (2, 5):
+                ("queue", "Queue", "home"), ("summary", "Summary", "summary"),
+                ("videos", "Thumbnails", "picture"), ("schedule", "Schedule", "moon"),
+                ("check", "PC check", "power"), ("speed", "Upload speed", "speed"), ("log", "Log", "log"), ("settings", "Settings", "settings"))):
+            if i in (3, 7):
                 box.addSpacing(8)
                 box.addWidget(line())
                 box.addSpacing(8)
@@ -279,14 +285,19 @@ class Window(QMainWindow):
             key = "queue"  # which says what's missing
         self.nav_buttons["queue" if key == "upload" else key].setChecked(True)  # uploading starts from the queue
         self.pages.setCurrentWidget(self.page[key])
+        if key == "videos":
+            self.videos.opened()
+        elif key == "speed":
+            self.speed.opened()
         self.show_log()
 
     def on_search(self, text):
         self.queue_grid.filter(text)
         self.history_grid.filter(text)
+        self.videos.show_cards()
         self.show_log(True)
         if text and self.pages.currentWidget() not in (
-                self.page["queue"], self.page["summary"], self.page["log"]):
+                self.page["queue"], self.page["summary"], self.page["videos"], self.page["log"]):
             self.go("queue")
 
     # ------------------------------------------------------------ what must be right before uploading
@@ -387,7 +398,7 @@ class Window(QMainWindow):
         else:
             self.queue_empty.setText("Choose the folder your recordings wait in." if not folder else
                                      "Nothing is waiting in the queue folder.")
-        files.sort(key=lambda f: (f[0], f[2].name.lower()))
+        files.sort(key=lambda x: upload_order(x[0], x[2]))
         cards, self.queue_cards, self.queue_files = [], {}, []
         for made, size, f in files:
             details = self.file_details(f, made, size)
@@ -398,6 +409,8 @@ class Window(QMainWindow):
             state = ("Already uploaded" if sent else self.paused_text(record) if record else
                      "Removed. Upload all skips it, click to upload it." if str(f) in skipped else
                      "The queue pauses here" if str(f) in self.held() else "Waiting")
+            if not sent and not (record and record.get("discard")) and str(f) not in skipped:
+                state += self.estimate(self.left_to_send(f))
             card = Card(f.stem, details, f"{f.name}\nClick to upload it now")
             if str(f) == self.uploading:
                 card.set_state(self.upload_state[0] or "Starting…", self.upload_state[1])
@@ -421,6 +434,19 @@ class Window(QMainWindow):
         self.show_next()
         self.refresh()
 
+    def left_to_send(self, f):
+        """Bytes of a video that YouTube doesn't have yet."""
+        record = self.record(f) or {}
+        try:
+            return max(0, f.stat().st_size - (0 if record.get("expired") else record.get("sent", 0)))
+        except OSError:
+            return 0
+
+    def estimate(self, size):
+        """How long size bytes should take, to put after other details; "" if no speed has been measured yet"""
+        text = self.speed.time_for(size)
+        return f"  ·  {text if text.startswith('under') else 'about ' + text} to upload" if text else ""
+
     def scan_folder(self):
         """-> ({video file: (made, size)}, how many other files), in the queue folder and every folder inside it"""
         folder, done, found, others = self.settings.value("queue", ""), self.folder("done"), {}, 0
@@ -439,7 +465,7 @@ class Window(QMainWindow):
                     info = f.stat()
                 except OSError:  # it has just gone
                     continue
-                found[f] = (getattr(info, "st_birthtime", info.st_ctime), info.st_size)
+                found[f] = (made_on(f, info), info.st_size)
         return found, others
 
     def file_details(self, f, made, size):
@@ -509,11 +535,21 @@ class Window(QMainWindow):
         thumbs = [r.thumb for r in rows]
         if self.path and str(self.path) == path:
             thumbs += [self.preview, self.now_thumb]
-            size = self.file_info.text().rpartition("  ·  ")[2]
-            self.file_info.setText(f"{res}  ·  {size}" if res else size)
-            self.now_info.setText(self.file_info.text())
+            self.show_info(res)
         for t in thumbs:
             t.set(picture, fmt_length(length) if length else "")
+
+    def show_info(self, res=""):
+        """Resolution, size and expected time of the video on the Upload page."""
+        if self.link:  # it's done
+            return
+        try:
+            size = self.path.stat().st_size
+        except OSError:  # it has moved to Done
+            return
+        text = f"{res}  ·  {fmt_size(size)}" if res else fmt_size(size)
+        self.file_info.setText(text + self.estimate(self.left_to_send(self.path)))
+        self.now_info.setText(self.file_info.text())
 
     # ------------------------------------------------------------ upload
     def upload_page(self):
@@ -598,8 +634,7 @@ class Window(QMainWindow):
         self.drop.hide()
         self.details.show()
         self.file_label.setText(path.name)
-        self.file_info.setText(fmt_size(path.stat().st_size))
-        self.now_info.setText(self.file_info.text())
+        self.show_info()
         self.title.setText(record["title"] if record else youtube.clean_title(path.stem))
         self.description.setPlainText(record["description"] if record else "")
         self.preview.set(QPixmap(), "")
@@ -628,6 +663,7 @@ class Window(QMainWindow):
         path, title = self.path, youtube.clean_title(self.title.text())
         description = self.description.toPlainText().replace("<", "").replace(">", "")[:5000]
         record, self.paused_run = self.record(path), ""
+        self.speed.stop_test()  # it would slow the upload down
         if youtube.key(path) in self.removing or not path.is_file():
             self.end_run("")
             self.say_upload("The cancelled upload is still being removed. Try again in a moment." if path.is_file()
@@ -1098,13 +1134,16 @@ class Window(QMainWindow):
             self.tray.setToolTip(f"{APP_NAME}\n{text}"[:120] if self.uploading else APP_NAME)
         card = self.queue_cards.get(self.uploading)
         if card:
-            self.upload_state = (text.split("  ·  ")[0], self.upload_state[1])
+            parts = text.split("  ·  ")
+            self.upload_state = ("  ·  ".join(parts[:1] + [p for p in parts[1:] if p.endswith(" left")]),
+                                 self.upload_state[1])
             card.set_state(*self.upload_state)
 
     def on_progress(self, sent, size):
         now = time.monotonic()
         if not self.first:
             self.first = (now, sent)
+            self.speed_seen = None
             if sent:
                 log.add(f"Carrying on an earlier upload from {fmt_size(sent)}.")
         for bar in (self.bar, self.now_bar):
@@ -1112,6 +1151,7 @@ class Window(QMainWindow):
         self.upload_state = (self.upload_state[0], sent / size)
         text, took = f"Uploading {sent * 100 // size}%  ·  {fmt_size(sent)} of {fmt_size(size)}", now - self.first[0]
         if took > 3 and sent > self.first[1]:
+            self.speed_seen = (sent - self.first[1], took)
             speed = (sent - self.first[1]) / took
             text += f"  ·  {speed * 8 / 1e6:.1f} Mbps  ·  {fmt_left((size - sent) / speed)} left"
         self.say_upload(text)
@@ -1122,6 +1162,9 @@ class Window(QMainWindow):
         self.unfinished = youtube.unfinished()
         if state == "done":
             self.show_uploaded(result["entry"], result["moved"])
+            self.speed.read_for = ""  # there's one more video to average
+            if self.speed_seen:
+                self.speed.uploaded(*self.speed_seen)
             if self.run:
                 self.run["done"] += 1
                 if result["entry"]["privacy"] != "unlisted":
@@ -1153,6 +1196,8 @@ class Window(QMainWindow):
     def show_uploaded(self, entry, moved):
         self.link = f"https://youtu.be/{entry['id']}"
         self.link_label.setText(self.link)
+        res = self.seen.get(str(self.path), (0, None, ""))[2]
+        self.file_info.setText(f"{res}  ·  {fmt_size(entry['size'])}" if res else fmt_size(entry["size"]))
         privacy = entry["privacy"]
         self.status.setText(
             f"Done. YouTube confirms it's unlisted. {moved} It may need a few minutes to process before it plays."
@@ -1237,7 +1282,8 @@ class Window(QMainWindow):
             if paused:
                 controls[0].setEnabled(not self.worker)
             state = self.paused_text(paused) if paused else "The queue pauses here" if held else ""
-            w = ListRow(i + 1, f.stem, details + (f"  ·  {state}" if state else ""), controls)
+            w = ListRow(i + 1, f.stem, details + (f"  ·  {state}" if state else "") + self.estimate(self.left_to_send(f)),
+                        controls)
             w.clicked.connect(lambda f=f: self.set_clip(f))
             self.next_rows[str(f)] = w
             self.next_list.addWidget(w)
@@ -1310,8 +1356,16 @@ class Window(QMainWindow):
             if path in self.seen or Path(path).is_file():
                 self.look(path)
 
+    def videos_page(self):
+        self.videos = Videos(self)
+        return self.videos
+
+    def speed_page(self):
+        self.speed = Speed(self)
+        return self.speed
+
     # ------------------------------------------------------------ schedule
-    def combo(self, key, choices, default):
+    def combo(self, key, choices, default, page="Schedule"):
         """A dropdown whose choice is remembered under key."""
         c = Dropdown()
         c.setFixedWidth(280)
@@ -1319,7 +1373,7 @@ class Window(QMainWindow):
             c.addItem(text, value)
         c.setCurrentIndex(max(0, c.findData(self.settings.value(key, default))))
         c.currentIndexChanged.connect(lambda _i: (self.settings.setValue(key, c.currentData()), self.refresh(),
-                                                  log.add(f"Schedule: {key.replace(chr(95), chr(32))} set to \"{c.currentText()}\"")))
+                                                  log.add(f"{page}: {key.replace(chr(95), chr(32))} set to \"{c.currentText()}\"")))
         return c
 
     def time(self, key, default):
@@ -1331,7 +1385,9 @@ class Window(QMainWindow):
     def schedule_page(self):
         area, box = scroll_page()
         box.addWidget(label("Schedule", "h1"))
-        box.addWidget(self.setup_box())
+        self.need_folders = panel(row(label("Choose your Queue and Done folders in Settings first."), None,
+                                      button("Settings", lambda: self.go("settings"), "link")))
+        box.addWidget(self.need_folders)
         self.night = Switch(self.settings.value("overnight", False, type=bool))
         self.night.clicked.connect(self.night_clicked)
         self.wake_time = self.time("wake_time", "02:00")
@@ -1347,25 +1403,21 @@ class Window(QMainWindow):
         self.schedule_note = label("", "dim", wrap=True)
         when = panel(
             label("When", "h2"),
-            setting("Upload overnight", "Wake the PC from sleep, upload the queue, then sleep again.", self.night),
+            setting("Upload overnight", "Wake the PC from sleep, upload the queue, then sleep or shut down.", self.night),
             self.schedule_note,
-            setting("Pause at the finish time", "On: a video still uploading then is paused, and the PC goes to sleep. It "
+            setting("Pause at the finish time", "On: a video still uploading then is paused, and the run ends. It "
                     "carries on the next night, or starts again if YouTube has let it expire. Off: that video is finished "
                     "first.", self.pause_finish),
             setting("Wake at", ASLEEP + " If it's already on, that night is skipped.", self.wake_time),
             setting("Finish", "", self.finish),
             setting("Finish by", "Type a time to finish by it. No new video starts after this.", self.finish_time),
+            setting("When it's finished", "After shutting down, the PC can't wake itself for the next night: turn it on and "
+                    "put it to sleep first. Unsaved work in another program can stop a shutdown.",
+                    self.combo("after", (("sleep", "Put the PC to sleep"), ("off", "Shut the PC down")), "sleep")),
             setting("If you use the PC during a run", "", self.combo(
-                "in_use", (("stay", "Keep uploading, don't sleep after"), ("sleep", "Sleep when done anyway")), "stay")))
-        later = panel(
-            row(label("Later", "h2"), label("Not used yet", "soon"), None),
-            setting("Originals after upload", "For now they always move to the Done folder.", self.combo(
-                "originals", (("keep", "Move to the Done folder"), ("recycle", "Send to the Recycle Bin")), "keep")),
-            setting("Copyright claims", "", self.combo(
-                "claims", (("flag", "Leave the video up and flag it"), ("ignore", "Do nothing")), "flag")))
-        self.plan = (when, later)
-        for w in self.plan:
-            box.addWidget(w)
+                "in_use", (("stay", "Keep uploading, then leave it on"), ("sleep", "Sleep or shut down anyway")), "stay")))
+        self.plan = when
+        box.addWidget(when)
         box.addStretch()
         return area
 
@@ -1516,9 +1568,23 @@ class Window(QMainWindow):
         self.startup.clicked.connect(self.startup_clicked)
         self.startup_note = label("", "dim", wrap=True)
         self.startup_note.hide()
-        box.addWidget(panel(label("Startup", "h2"), setting(
-            "Start with Windows", "Opens in the tray, by the clock, when you sign in to Windows.", self.startup),
-            self.startup_note))
+        self.to_tray = Switch(self.settings.value("close_to_tray", True, type=bool))
+        self.to_tray.clicked.connect(lambda: (
+            self.settings.setValue("close_to_tray", self.to_tray.isChecked()),
+            log.add(f"Settings: close to tray switched {'on' if self.to_tray.isChecked() else 'off'}")))
+        box.addWidget(panel(
+            row(label("After upload", "h2"), label("Not used yet", "soon"), None),
+            setting("Originals", "For now they always move to the Done folder.", self.combo(
+                "originals", (("keep", "Move to the Done folder"), ("recycle", "Send to the Recycle Bin")), "keep",
+                "Settings")),
+            setting("Copyright claims", "", self.combo(
+                "claims", (("flag", "Leave the video up and flag it"), ("ignore", "Do nothing")), "flag", "Settings"))))
+        box.addWidget(panel(
+            label("App", "h2"),
+            setting("Start with Windows", "Opens in the tray, by the clock, when you sign in to Windows.", self.startup),
+            self.startup_note,
+            setting("Close to tray", "On: closing the window keeps the app running in the tray, and uploads carry on. Off: "
+                    "closing the window quits the app.", self.to_tray)))
         box.addWidget(panel(label("About", "h2"), label(
             "Night Uploader is a personal project in development. It isn't affiliated with or endorsed by YouTube or "
             "Google.", "dim", wrap=True), row(
@@ -1542,7 +1608,7 @@ class Window(QMainWindow):
 
     # ------------------------------------------------------------ tray
     def use_tray(self):
-        """From here on, closing the window only hides it; Quit in the tray's menu closes the app."""
+        """From here on, closing the window can just hide it; Quit in the tray's menu closes the app."""
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         QApplication.setQuitOnLastWindowClosed(False)
@@ -1660,7 +1726,8 @@ class Window(QMainWindow):
             for key, (b, path) in rows.items():
                 b.setText("  Change" if self.settings.value(key, "") else "  Choose")
                 path.setText(self.folder_text(key))
-        for w in (*self.plan, self.top_upload, self.queue_grid):
+        self.need_folders.setVisible(not ready)
+        for w in (self.plan, self.top_upload, self.queue_grid):
             w.setEnabled(ready)
         for key, w in self.folder_labels.items():
             w.setText(self.folder_text(key))
@@ -1700,11 +1767,15 @@ class Window(QMainWindow):
             "Overnight uploading is off. Upload all does the queue now, or click a video to upload just that one."
             if not self.night.isChecked() else
             "Confirm your channel first, or nothing will be uploaded." if not self.settings.value("channel_id", "") else
-            f"The PC wakes at {self.wake_time.text()}, uploads the queue and finishes {end}.")
+            f"The PC wakes at {self.wake_time.text()}, uploads the queue and finishes {end}." + (
+                " Then it shuts down." if self.overnight.shuts_down() else ""))
 
     def show_buttons(self):
         """Pause, Cancel upload, Resume and Upload all, as things stand."""
         self.show_night()
+        self.videos.show_state()
+        if self.pages.currentWidget() is self.speed:
+            self.speed.show_state()
         busy, ready = self.worker is not None, self.folders_ready() and self.right_channel()
         can_stop = bool(self.uploading and busy and not self.worker.stopped and not self.worker.final)
         record = self.record(self.path)
@@ -1721,7 +1792,7 @@ class Window(QMainWindow):
             b.setEnabled(bool(self.run) or bool((not busy or can_stop) and ready and self.waiting()))
 
     def closeEvent(self, e):
-        if self.tray and not self.quitting:
+        if self.tray and not self.quitting and self.to_tray.isChecked():
             e.ignore()
             self.hide()
             if not self.settings.value("tray_told", False, type=bool):
@@ -1737,6 +1808,8 @@ class Window(QMainWindow):
         self.tidy_timer.stop()
         self.folder_timer.stop()
         self.overnight.timer.stop()
+        self.videos.stop()
+        self.speed.stop()
         self.overnight.phase = ""
         if self.schedule_timer.isActive():
             self.set_schedule()

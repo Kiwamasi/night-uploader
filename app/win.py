@@ -261,6 +261,14 @@ def sleep_pc():
     return bool(f(0, 0, 0))
 
 
+def shut_down():
+    """Turn the PC off. Returns False if Windows refused. Nothing is forced: a program with unsaved work can stop it."""
+    try:
+        return _run("shutdown", "/s", "/t", "0").returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def keep_awake(on, screen=True):
     f = ctypes.windll.kernel32.SetThreadExecutionState
     f.argtypes, f.restype = [wintypes.DWORD], wintypes.DWORD

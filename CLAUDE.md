@@ -21,7 +21,7 @@ uploading, the overnight run and the wake test are built; playlists and automati
 3. Check a queue folder. If it's empty, go back to sleep.
 4. For each video (Video Cutter does any shrinking, not this app): upload as **unlisted**, add it to that game's playlist, move the
    original out of the queue.
-5. Sleep when done, unless the user has started using the PC (their choice on the Schedule page).
+5. Sleep when done (or shut down: setting `after`), unless the user has started using the PC (their choice on the Schedule page).
 
 Titles are automatic (game, date, part). The home upload speed is the bottleneck, so file size matters most.
 
@@ -50,12 +50,20 @@ which makes the recordings. Its exports are lossless and large by default; it ca
   queue run, and sleeps the PC after a countdown unless someone is there (`win.idle`).
 - `app/theme.py`: colours, style sheet, icons (Windows' icon font), logo. YouTube-like, but never YouTube's or
   Google's logos. `app/widgets.py`: cards, card grid, switches, setting rows.
-- Closing the window hides it in the tray (`Window.use_tray`, only set up by `main()`); Quit really closes. "Start with
+- The Schedule page holds only what belongs to the overnight run; everything else goes in Settings.
+- Closing the window hides it in the tray unless that's switched off (`Window.use_tray`, only set up by `main()`); Quit really closes. "Start with
   Windows" is an entry in the user's `Run` registry key that starts the app with `--tray`.
 - `tools/make_icon.py` writes `app/icon.ico` from `theme.draw_logo`; run it after changing the drawing.
   `tools/create_shortcut.ps1` makes the Windows shortcut (gitignored).
-- `app/files.py`: `move_to_done`. After an upload from the queue is confirmed unlisted, its file moves to the same
+- `app/files.py`: `made_on` and `upload_order` decide the queue's order (creation date, then the date in the name).
+  `move_to_done`: after an upload from the queue is confirmed unlisted, its file moves to the same
   subfolder of Done, never replacing anything (agreed with the user). Files picked from elsewhere are left alone.
+- `app/speed.py`: the Upload speed page (`Speed`) and `measure`, which posts random data to Cloudflare over one connection.
+  The setting `speed` holds the last speed, from a test or a real upload (`Speed.uploaded`), and every estimate uses it
+  (`Window.estimate`). Average videos come from `youtube.file_sizes` (the owner-only `fileDetails` part, 1 unit per 50).
+- `app/videos.py`: the Thumbnails page (`Videos`): all the channel's videos, numbered titles and one thumbnail for many at
+  once. Always previewed and confirmed first. `title_changes.json` (gitignored) holds the last batch, for undo.
+  `edit_units` counts what the page has spent today, to leave quota for uploads.
 - `app/log.py`: `night_uploader.log` (gitignored), shown on the Log page. Log anything worth knowing, never secrets.
 - `app/youtube.py`: sign-in, channel, resumable uploads, status, deleting cancelled uploads. Standard library only, no
   Qt; never prints or logs. Private files it and the window write (gitignored): `token.json`, `upload_sessions.json`,
@@ -122,6 +130,9 @@ which makes the recordings. Its exports are lossless and large by default; it ca
 - Titles: at most 100 characters, no `<` or `>`.
 - With "Testing" status, sign-ins expire after 7 days. Otherwise a refresh token can still stop working, e.g. if revoked
   or unused for six months. The "unverified app" warning at sign-in is expected.
+- `videos.update` with `part=snippet` clears whatever is left out (description, tags), so `youtube.set_title` reads the
+  snippet first and sends it all back. It refuses if the title isn't the expected one, so a retry can't number twice.
+- `thumbnails.set`: JPEG or PNG, 50 units, needs a verified account; channels have a daily limit, without a number.
 - `videos.delete` works with the `youtube` scope and costs 50 units.
 - Resumable uploads: save the session URI, ask the server how much it has (308 + `Range` header) and carry on from the
   next byte. Back off exponentially on 5xx errors.
