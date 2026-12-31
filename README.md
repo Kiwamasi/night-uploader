@@ -27,7 +27,7 @@ Everything is uploaded as unlisted, and files move from Queue to Done once YouTu
 - Videos upload in the order they were created. A file without a real creation date goes by the date in its name, like
   `CoD 19-07-26 19-51` (day first).
 - The Queue page follows your Queue folder live, folders inside it too, and shows how far each upload is.
-- On Summary, **Pause** on a waiting video makes the queue pause when it gets there. **Remove** takes a video out of the
+- On Summary, **Up next** shows the whole queue in upload order, 5 to a page. **Pause** on a waiting video makes the queue pause when it gets there. **Remove** takes a video out of the
   queue, or deletes it from your channel if it's there. It never deletes the file on your PC.
 - **Cancel upload** also removes it from YouTube. If the video had already finished, it's deleted and the app checks that
   it's gone. If that can't be done right away, e.g. offline, the app keeps trying. The file on your PC isn't touched.

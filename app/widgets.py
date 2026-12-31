@@ -300,14 +300,14 @@ class ListRow(QWidget):
         text.setSpacing(2)
         text.addStretch()
         text.addWidget(name)
-        self.about, self.details = details, label(details, "dim")
+        self.about, self.details = details, label(details, "dim", wrap=True)
         text.addWidget(self.details)
         text.addStretch()
         r = QHBoxLayout(self)
         r.setContentsMargins(0, 0, 0, 0)
         r.setSpacing(16)
         position = label(str(number), "dim")
-        position.setFixedWidth(16)
+        position.setMinimumWidth(24)
         r.addWidget(position)
         r.addWidget(self.thumb)
         r.addLayout(text, 1)
@@ -359,6 +359,7 @@ class CardGrid(QWidget):
         width = (self.width() - self.GAP * (self.columns - 1)) // self.columns
         shown = self.shown()
         for c in self.cards:
+            c.setParent(self)  # first: showing a card without a parent opens it as a window of its own
             c.setVisible(c in shown)
         for i, c in enumerate(shown):
             c.set_width(max(160, width))

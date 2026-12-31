@@ -43,7 +43,7 @@ STARTUP = "NightUploader"  # its name in Windows' list of start-up apps
 HISTORY = youtube.ROOT / "history.json"  # private; .gitignore covers it
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".m4v", ".ts", ".flv", ".avi", ".webm")
 PIPE = "NightUploader.App"  # how a second start reaches the window that's already open
-NEXT_SHOWN = 5  # videos listed under Up next
+NEXT_SHOWN = 5  # videos on each page of Up next
 RECENT = 120    # seconds a file must have been left alone before the queue uploads it by itself
 TIDY_EVERY = 10 * 60 * 1000  # ms between looking at how recent uploads are doing
 QUIET = 10      # seconds without a change before a growing file counts as finished
@@ -1251,7 +1251,18 @@ class Window(QMainWindow):
         self.next_info = label("", "dim", wrap=True)
         self.next_list = QVBoxLayout()
         self.next_list.setSpacing(12)
-        box.addWidget(panel(row(label("Up next", "h2"), None, self.all_btns[1]), self.next_list, self.next_info))
+        self.next_page, self.page_label = 0, label("", "dim")
+        self.page_btns = [button("", lambda by=by: self.turn_page(by), "round", icon, tip)
+                          for icon, tip, by in (("back", "Previous page", -1), ("next", "Next page", 1))]
+        self.page_row = QWidget()
+        pages = QHBoxLayout(self.page_row)
+        pages.setContentsMargins(0, 0, 0, 0)
+        pages.setSpacing(4)
+        for w in (self.page_btns[0], self.page_label, self.page_btns[1]):
+            pages.addWidget(w)
+        self.next_count = label("", "dim")
+        box.addWidget(panel(row(label("Up next", "h2"), self.next_count, None, self.page_row, self.all_btns[1]),
+                            self.next_list, self.next_info))
 
         box.addWidget(label("History", "h2"))
         self.history_note = label("", "dim", wrap=True)
@@ -1263,6 +1274,10 @@ class Window(QMainWindow):
         box.addStretch()
         return area
 
+    def turn_page(self, by):
+        self.next_page += by
+        self.show_next()
+
     def show_next(self):
         """List the paused uploads, and the videos the queue would upload next."""
         self.show_paused()
@@ -1272,7 +1287,15 @@ class Window(QMainWindow):
             w.deleteLater()
         self.next_rows = {}
         waiting = self.waiting()
-        for i, (f, details) in enumerate(waiting[:NEXT_SHOWN]):
+        pages = max(1, -(-len(waiting) // NEXT_SHOWN))
+        self.next_page = min(max(0, self.next_page), pages - 1)  # the queue may have got shorter
+        first = self.next_page * NEXT_SHOWN
+        self.page_label.setText(f"Page {self.next_page + 1} of {pages}")
+        self.page_btns[0].setEnabled(self.next_page > 0)
+        self.page_btns[1].setEnabled(self.next_page < pages - 1)
+        self.page_row.setVisible(pages > 1)
+        self.next_count.setText(f"{len(waiting)} video{'s' if len(waiting) != 1 else ''}" if waiting else "")
+        for i, (f, details) in enumerate(waiting[first:first + NEXT_SHOWN], first):
             paused, held = self.record(f), str(f) in self.held()
             controls = (
                 button("Resume", lambda f=f: self.resume(youtube.key(f))) if paused else
@@ -1289,9 +1312,8 @@ class Window(QMainWindow):
             self.next_list.addWidget(w)
             if str(f) in self.seen:
                 self.show_look(str(f))
-        more = len(waiting) - NEXT_SHOWN
         self.next_info.setText("  ".join(filter(None, (
-            f"And {more} more." if more > 0 else "", self.run_text if not self.run else "",
+            self.run_text if not self.run else "",
             "Nothing else is waiting in the queue." if not waiting else
             "It stops after this one." if self.run and self.run["stop"] else
             "The next one starts by itself once this one is confirmed and moved." if self.run else
