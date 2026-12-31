@@ -2,8 +2,8 @@
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractButton, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
-    QWidget,
+    QAbstractButton, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QTimeEdit,
+    QVBoxLayout, QWidget,
 )
 
 import theme
@@ -120,6 +120,21 @@ class Dropdown(QComboBox):
 
     def wheelEvent(self, e):  # scrolling the page shouldn't change a setting
         e.ignore()
+
+
+class TimeBox(QTimeEdit):
+    """A time as HH:mm. Typing over the whole time starts again from the hours (Qt ignores the keys)."""
+
+    def __init__(self, time):
+        super().__init__(time)
+        self.setDisplayFormat("HH:mm")
+        self.setButtonSymbols(QTimeEdit.NoButtons)
+        self.setFixedWidth(90)
+
+    def keyPressEvent(self, e):
+        if e.text().isdigit() and ":" in self.lineEdit().selectedText():
+            self.setSelectedSection(QTimeEdit.HourSection)
+        super().keyPressEvent(e)
 
 
 class Thumb(QWidget):
@@ -348,7 +363,8 @@ class DropArea(QFrame):
         picture = QLabel(alignment=Qt.AlignCenter)
         picture.setPixmap(theme.icon("upload", theme.DIM, 48).pixmap(48, 48))
         self.text = label("Drag and drop a video to upload", "h2")
-        hint = label("It uploads as unlisted. Videos from your Queue folder move to Done afterwards; others stay where they are.", "dim")
+        hint = label("It uploads as unlisted. Videos from your Queue folder move to Done afterwards; others stay where "
+                     "they are.", "dim")
         box = QVBoxLayout(self)
         box.setSpacing(10)
         box.addStretch()

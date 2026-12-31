@@ -9,13 +9,13 @@ from PySide6.QtGui import (
 
 BG, RAISED, CHIP, HOVER = "#0f0f0f", "#181818", "#272727", "#3f3f3f"
 LINE, TEXT, DIM = "#303030", "#f1f1f1", "#aaaaaa"
-RED, BLUE, GREEN, AMBER = "#ff2d46", "#3ea6ff", "#2ba640", "#e0a030"
+RED, BLUE, GREEN = "#ff2d46", "#3ea6ff", "#2ba640"
 
 # Characters in Windows' own icon font
 ICONS = {
-    "menu": 0xE700, "search": 0xE721, "home": 0xE80F, "upload": 0xE898, "schedule": 0xE787, "history": 0xE81C,
-    "playlist": 0xE8FD, "power": 0xE7E8, "settings": 0xE713, "folder": 0xE8B7, "refresh": 0xE72C, "link": 0xE71B,
-    "copy": 0xE8C8, "open": 0xE8A7, "video": 0xE714, "add": 0xE710, "person": 0xE77B, "moon": 0xE708, "lock": 0xE72E,
+    "menu": 0xE700, "search": 0xE721, "home": 0xE80F, "upload": 0xE898, "schedule": 0xE787,
+    "power": 0xE7E8, "settings": 0xE713, "folder": 0xE8B7, "refresh": 0xE72C, "link": 0xE71B,
+    "copy": 0xE8C8, "open": 0xE8A7, "video": 0xE714, "add": 0xE710, "person": 0xE77B, "moon": 0xE708,
     "check": 0xE73E, "down": 0xE70D, "summary": 0xE9D2, "log": 0xE8A5,
 }
 

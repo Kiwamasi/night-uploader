@@ -547,7 +547,7 @@ def _upload(f, path, size, file, record, title, description, progress, cancelled
     checked, renew = not channel_id, False
 
     def tell(now):
-        nonlocal sent, saved
+        nonlocal sent
         sent = now
         progress(now, size)
         if time.monotonic() - saved > SAVE_EVERY:

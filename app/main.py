@@ -18,7 +18,8 @@ from PySide6.QtGui import QDesktopServices, QPainter, QPainterPath, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
-    QMessageBox, QPlainTextEdit, QProgressBar, QStackedWidget, QSystemTrayIcon, QTextEdit, QTimeEdit, QVBoxLayout, QWidget,
+    QMessageBox, QPlainTextEdit, QProgressBar, QStackedWidget, QSystemTrayIcon, QTextEdit, QTimeEdit,
+    QVBoxLayout, QWidget,
 )
 
 import files
@@ -30,7 +31,8 @@ import win
 import youtube
 from upload_test import Worker, fmt_left, fmt_size
 from widgets import (
-    Card, CardGrid, Dropdown, DropArea, ListRow, Switch, Thumb, button, label, line, panel, row, scroll_page, setting,
+    Card, CardGrid, Dropdown, DropArea, ListRow, Switch, Thumb, TimeBox, button, label, line, panel, row,
+    scroll_page, setting,
 )
 
 APP_NAME = "Night Uploader"
@@ -602,7 +604,8 @@ class Window(QMainWindow):
         self.description.setPlainText(record["description"] if record else "")
         self.preview.set(QPixmap(), "")
         self.bar.setValue(int(record["sent"] / record["size"] * 1000) if record else 0)
-        self.status.setText((self.paused_text(record) if record else "") if self.right_channel() else "Confirm your channel first." if self.channel else
+        self.status.setText((self.paused_text(record) if record else "") if self.right_channel() else
+                            "Confirm your channel first." if self.channel else
                             "Sign in first.")
         self.look(str(path))
         self.refresh()
@@ -1320,10 +1323,7 @@ class Window(QMainWindow):
         return c
 
     def time(self, key, default):
-        t = QTimeEdit(QTime.fromString(self.settings.value(key, default), "HH:mm"))
-        t.setDisplayFormat("HH:mm")
-        t.setButtonSymbols(QTimeEdit.NoButtons)
-        t.setFixedWidth(90)
+        t = TimeBox(QTime.fromString(self.settings.value(key, default), "HH:mm"))
         t.timeChanged.connect(lambda v: (self.settings.setValue(key, v.toString("HH:mm")), self.refresh()))
         t.editingFinished.connect(lambda: log.add(f"Schedule: {key.replace(chr(95), chr(32))} is {t.text()}"))
         return t
@@ -1349,12 +1349,12 @@ class Window(QMainWindow):
             label("When", "h2"),
             setting("Upload overnight", "Wake the PC from sleep, upload the queue, then sleep again.", self.night),
             self.schedule_note,
-            setting("Wake at", ASLEEP + " If it's already on, that night is skipped.", self.wake_time),
-            setting("Finish", "", self.finish),
-            setting("Finish by", "Type a time to finish by it. No new video starts after this.", self.finish_time),
             setting("Pause at the finish time", "On: a video still uploading then is paused, and the PC goes to sleep. It "
                     "carries on the next night, or starts again if YouTube has let it expire. Off: that video is finished "
                     "first.", self.pause_finish),
+            setting("Wake at", ASLEEP + " If it's already on, that night is skipped.", self.wake_time),
+            setting("Finish", "", self.finish),
+            setting("Finish by", "Type a time to finish by it. No new video starts after this.", self.finish_time),
             setting("If you use the PC during a run", "", self.combo(
                 "in_use", (("stay", "Keep uploading, don't sleep after"), ("sleep", "Sleep when done anyway")), "stay")))
         later = panel(
@@ -1695,10 +1695,12 @@ class Window(QMainWindow):
             self.avatar.setIcon(theme.icon("person", theme.TEXT, 32))
             self.big_avatar.setPixmap(theme.icon("person", theme.DIM, 64).pixmap(64, 64))
         end = f"by {self.finish_time.text()}" if self.finish.currentData() == "time" else "once the queue is empty"
-        self.tonight.setText("Choose your Queue and Done folders first." if not ready else 
-                             "Confirm your channel first, or nothing will be uploaded." if self.night.isChecked() and not self.settings.value("channel_id", "") else
-                             f"The PC wakes at {self.wake_time.text()}, uploads the queue and finishes {end}." if self.night.isChecked() else
-                             "Overnight uploading is off. Upload all does the queue now, or click a video to upload just that one.")
+        self.tonight.setText(
+            "Choose your Queue and Done folders first." if not ready else
+            "Overnight uploading is off. Upload all does the queue now, or click a video to upload just that one."
+            if not self.night.isChecked() else
+            "Confirm your channel first, or nothing will be uploaded." if not self.settings.value("channel_id", "") else
+            f"The PC wakes at {self.wake_time.text()}, uploads the queue and finishes {end}.")
 
     def show_buttons(self):
         """Pause, Cancel upload, Resume and Upload all, as things stand."""
