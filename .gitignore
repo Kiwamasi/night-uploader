@@ -1,0 +1,20 @@
+# Private data: sign-in files, settings, history, logs
+*.json
+*.log
+*_log.txt
+*.tmp
+.env
+client_secret*
+token*
+credentials*
+
+# Python and build output
+__pycache__/
+build/
+dist/
+*.exe
+
+# Videos
+*.mp4
+*.mkv
+*.mov

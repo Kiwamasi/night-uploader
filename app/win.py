@@ -1,0 +1,209 @@
+"""The Windows parts: scheduling a wake-up, sleeping, waking the screen and clicking."""
+import ctypes
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from ctypes import wintypes
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x1, 0x2
+WAKE_TIMERS = "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d"  # power plan setting "Allow wake timers"
+
+
+def _run(*args):
+    return subprocess.run(args, capture_output=True, text=True, errors="replace",
+                          creationflags=NO_WINDOW, timeout=30)
+
+
+# ---------------------------------------------------------------- scheduled task
+
+def task_xml(when, exe, arguments, user, folder):
+    """A run-once task that wakes the PC. `when` is a local datetime."""
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Wakes the PC for the Night Uploader wake test.</Description></RegistrationInfo>
+  <Triggers><TimeTrigger>
+    <StartBoundary>{when:%Y-%m-%dT%H:%M:%S}</StartBoundary><Enabled>true</Enabled>
+  </TimeTrigger></Triggers>
+  <Principals><Principal id="Author">
+    <UserId>{escape(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>
+  </Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <Enabled>true</Enabled>
+    <WakeToRun>true</WakeToRun>
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec>
+    <Command>{escape(exe)}</Command>
+    <Arguments>{escape(arguments)}</Arguments>
+    <WorkingDirectory>{escape(folder)}</WorkingDirectory>
+  </Exec></Actions>
+</Task>
+"""
+
+
+def create_wake_task(name, when, script, *args):
+    exe = Path(sys.executable)
+    if exe.with_name("pythonw.exe").exists():
+        exe = exe.with_name("pythonw.exe")
+    user = f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
+    xml = task_xml(when, str(exe), subprocess.list2cmdline([str(script), *args]), user, str(Path(script).parent))
+    fd, path = tempfile.mkstemp(suffix=".xml")
+    os.close(fd)
+    try:
+        Path(path).write_text(xml, encoding="utf-16")
+        r = _run("schtasks", "/Create", "/TN", name, "/XML", path, "/F")
+    finally:
+        os.unlink(path)
+    if r.returncode:
+        raise RuntimeError((r.stderr or r.stdout).strip() or "Windows refused to create the scheduled task.")
+
+
+def delete_task(name):
+    _run("schtasks", "/Delete", "/TN", name, "/F")
+
+
+# ---------------------------------------------------------------- power
+
+def wake_timers_state():
+    """0 = off, 1 = on, 2 = important ones only, None = couldn't tell (plugged-in value)."""
+    out = _run("powercfg", "/q", "SCHEME_CURRENT", "SUB_SLEEP", WAKE_TIMERS).stdout
+    values = re.findall(r"0x([0-9a-fA-F]{8})\s*$", out, re.M)
+    return int(values[-2], 16) if len(values) >= 2 else None  # last two lines: plugged in, battery
+
+
+def enable_wake_timers():
+    _run("powercfg", "/setacvalueindex", "SCHEME_CURRENT", "SUB_SLEEP", WAKE_TIMERS, "1")
+    _run("powercfg", "/setactive", "SCHEME_CURRENT")
+    return wake_timers_state() == 1
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16), ("d", ctypes.c_ubyte * 8)]
+
+
+SUB_NONE = _GUID(0xFEA3413E, 0x7E05, 0x4911, (ctypes.c_ubyte * 8)(0x9A, 0x71, 0x70, 0x03, 0x31, 0xF1, 0xC2, 0x94))
+CONSOLELOCK = _GUID(0x0E796BDB, 0x100D, 0x47D6, (ctypes.c_ubyte * 8)(0xA2, 0xD5, 0xF7, 0xD2, 0xDA, 0xA5, 0x1F, 0x51))
+
+
+def logon_after_sleep():
+    """Whether Windows shows the logon screen after sleep (plugged in). None = couldn't tell."""
+    power = ctypes.WinDLL("powrprof")
+    scheme, value = ctypes.POINTER(_GUID)(), wintypes.DWORD()
+    power.PowerGetActiveScheme.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(_GUID))]
+    power.PowerReadACValueIndex.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(_GUID)] * 3 + [
+        ctypes.POINTER(wintypes.DWORD)]
+    if power.PowerGetActiveScheme(None, ctypes.byref(scheme)):
+        return None
+    try:
+        failed = power.PowerReadACValueIndex(None, scheme, ctypes.byref(SUB_NONE), ctypes.byref(CONSOLELOCK),
+                                             ctypes.byref(value))
+    finally:
+        free = ctypes.windll.kernel32.LocalFree
+        free.argtypes, free.restype = [ctypes.c_void_p], ctypes.c_void_p
+        free(scheme)
+    return None if failed else bool(value.value)
+
+
+def set_logon_after_sleep(on):
+    """Runs powercfg as administrator (Windows asks first). False if that was declined."""
+    f = ctypes.windll.shell32.ShellExecuteW
+    f.argtypes = [wintypes.HWND] + [wintypes.LPCWSTR] * 4 + [ctypes.c_int]
+    f.restype = ctypes.c_ssize_t
+    command = (f"/c powercfg /SETACVALUEINDEX SCHEME_CURRENT SUB_NONE CONSOLELOCK {int(on)}"
+               " && powercfg /SETACTIVE SCHEME_CURRENT")
+    return f(None, "runas", "cmd.exe", command, None, 0) > 32
+
+
+def clocks():
+    """(seconds since boot, the same without time spent asleep). The gap grows only while asleep."""
+    k = ctypes.windll.kernel32
+    k.GetTickCount64.restype = ctypes.c_ulonglong
+    awake = ctypes.c_ulonglong()
+    k.QueryUnbiasedInterruptTime(ctypes.byref(awake))
+    return k.GetTickCount64() / 1000, awake.value / 1e7
+
+
+def slept_total():
+    total, awake = clocks()
+    return total - awake
+
+
+class _LUID(ctypes.Structure):
+    _fields_ = [("Low", wintypes.DWORD), ("High", wintypes.LONG)]
+
+
+class _PRIVILEGES(ctypes.Structure):
+    _fields_ = [("Count", wintypes.DWORD), ("Luid", _LUID), ("Attributes", wintypes.DWORD)]
+
+
+def _allow_sleep_call():
+    """SetSuspendState needs the shutdown privilege switched on for this process."""
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(_LUID)]
+    adv.AdjustTokenPrivileges.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(_PRIVILEGES),
+                                          wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p]
+    token = wintypes.HANDLE()
+    if not adv.OpenProcessToken(k.GetCurrentProcess(), 0x28, ctypes.byref(token)):
+        return
+    try:
+        p = _PRIVILEGES(1, _LUID(), 2)
+        if adv.LookupPrivilegeValueW(None, "SeShutdownPrivilege", ctypes.byref(p.Luid)):
+            adv.AdjustTokenPrivileges(token, False, ctypes.byref(p), 0, None, None)
+    finally:
+        k.CloseHandle(token)
+
+
+def sleep_pc():
+    """Sleep with wake timers left on. Returns False if Windows refused; returns after the PC wakes."""
+    _allow_sleep_call()
+    f = ctypes.WinDLL("powrprof").SetSuspendState
+    f.argtypes, f.restype = [ctypes.c_ubyte] * 3, ctypes.c_ubyte
+    return bool(f(0, 0, 0))
+
+
+def keep_awake(on):
+    f = ctypes.windll.kernel32.SetThreadExecutionState
+    f.argtypes, f.restype = [wintypes.DWORD], wintypes.DWORD
+    f(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED if on else 0))
+
+
+# ---------------------------------------------------------------- mouse
+
+def _mouse(flags, dx=0, dy=0):
+    f = ctypes.windll.user32.mouse_event
+    f.argtypes, f.restype = [wintypes.DWORD] * 4 + [ctypes.c_size_t], None
+    f(flags, dx & 0xFFFFFFFF, dy & 0xFFFFFFFF, 0, 0)
+
+
+def wake_screen():
+    """Mouse movement is what makes Windows turn the monitor back on after a timed wake."""
+    _mouse(0x1, 8, 0)
+    _mouse(0x1, -8, 0)
+
+
+def click_window(hwnd):
+    """A real mouse click in the middle of a window/control. False if Windows blocked it (e.g. locked)."""
+    u = ctypes.windll.user32
+    u.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    r = wintypes.RECT()
+    if not u.GetWindowRect(hwnd, ctypes.byref(r)):
+        return False
+    if not u.SetCursorPos((r.left + r.right) // 2, (r.top + r.bottom) // 2):
+        return False
+    _mouse(0x2)
+    _mouse(0x4)
+    return True
