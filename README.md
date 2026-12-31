@@ -10,6 +10,13 @@ YouTube channel, and sorts them into playlists.
 - Windows (it doesn't run on anything else)
 - Python 3.10+
 - PySide6: `pip install PySide6`
+- ffmpeg on PATH, for video pictures and lengths
+
+## Open it
+
+Double-click `Night Uploader.pyw`. Choose a Queue and a Done folder, sign in and confirm your
+channel, then upload one video at a time, as unlisted. Uploaded files move from Queue to Done. The overnight run isn't
+built yet: its choices on the Schedule page are saved but do nothing for now.
 
 ## Wake Test
 

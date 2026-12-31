@@ -8,11 +8,12 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
+import log as app_log
+import theme
 import win
 
 APP_NAME = "Night Uploader – Wake Test"
@@ -31,6 +32,8 @@ def now():
 def log(text):
     with LOG.open("a", encoding="utf-8") as f:
         f.write(f"{now():%Y-%m-%d %H:%M:%S}  {text}\n")
+    app_log.add(f"PC check: {text}", app_log.PROBLEM if text.startswith(("FAILED", "Couldn't", "Windows refused")) else
+                app_log.OK if text.startswith("PASSED") else app_log.INFO)
 
 
 def load():
@@ -251,21 +254,9 @@ class WokeWindow(QWidget):
         e.accept()
 
 
-def apply_dark_theme(app):
-    app.setStyle("Fusion")
-    pal = QPalette()
-    for role, c in ((QPalette.Window, (40, 40, 45)), (QPalette.WindowText, (225, 225, 230)),
-                    (QPalette.Base, (30, 30, 34)), (QPalette.Text, (225, 225, 230)),
-                    (QPalette.Button, (55, 55, 62)), (QPalette.ButtonText, (225, 225, 230)),
-                    (QPalette.Highlight, (70, 130, 220)), (QPalette.HighlightedText, (255, 255, 255))):
-        pal.setColor(role, QColor(*c))
-    app.setPalette(pal)
-    app.setStyleSheet("QLabel, QPushButton { font-size: 14px; }")
-
-
 def main():
     app = QApplication(sys.argv)
-    apply_dark_theme(app)
+    theme.apply(app)
     if "--woke" in sys.argv:
         try:
             win.delete_task(TASK)

@@ -1,0 +1,110 @@
+# Night Uploader
+
+A Windows app that archives the user's own gameplay to their own YouTube channel overnight. In development:
+the window, single uploads and the wake test work; the nightly run isn't built.
+
+## Rules
+
+- Never make or change anything without asking the user first.
+- Short replies, answer first. Look facts up; don't guess.
+- No repeat sign-ins, no nightly manual steps, no batch files. A proper app.
+- No new dependencies unless the user agrees.
+- Never move, change or delete the user's videos except as they've agreed.
+- **This repo is public.** Never commit, print or open the Google key file (`client_secret*.json`), tokens, logs,
+  state files or videos. Resumable-upload session URIs count as secrets too. Keep private details out of this file.
+- `..\Video Cutter` is a separate project: read only.
+
+## Planned behaviour (not built)
+
+1. The user sets a wake time. Task Scheduler wakes the PC from sleep.
+2. If the PC was already on, assume it's in use and skip tonight.
+3. Check a queue folder. If it's empty, go back to sleep.
+4. For each video: shrink to 720p with ffmpeg, upload as **unlisted**, add it to that game's playlist, move the
+   original out of the queue.
+5. Always sleep when done.
+
+Titles are automatic (game, date, part). The home upload speed is the bottleneck, so file size matters most.
+
+## Stack
+
+Python 3.10+, PySide6, ffmpeg + ffprobe on PATH (ffmpeg isn't used yet). Dark Qt Fusion style matching Video Cutter,
+which makes the recordings. Its exports are lossless and large by default; it can also export 1080p or 720p.
+
+## Layout
+
+- `Wake Test.pyw`: double-click launcher. Runs `app/wake_test.py` and shows errors in a message box, because there is
+  no console. Use the same pattern for new launchers.
+- `app/win.py`: the Windows parts, ctypes and command-line tools only (no Qt). Wake task (`create_wake_task`,
+  `delete_task`), wake timers, logon screen after sleep, `sleep_pc`, `keep_awake`, `wake_screen`, `click_window`.
+- `app/wake_test.py`: `SetupWindow` starts the test and sleeps the PC; the scheduled task reopens the script with
+  `--woke`, which shows `WokeWindow`. They share `wake_test_state.json` and `wake_test_log.txt` (gitignored).
+- `Night Uploader.pyw` / `app/main.py`: the app's window (`Window`): Queue, Summary (uploading now, up next, history), Schedule, PC check,
+  Log and Settings in the sidebar; Upload opens from a queue card or the top bar. Schedule choices are saved in QSettings but nothing uses them yet; pages for unbuilt features must
+  say so. Uploading and the schedule stay off until
+  a Queue and a Done folder are both chosen (`folders_ready`). Subfolders of the queue folder count as games. Uploads are off until the user confirms the
+  channel (`right_channel`), and `youtube.upload` checks it again with YouTube each time.
+- `app/theme.py`: colours, style sheet, icons (Windows' icon font), logo. YouTube-like, but never YouTube's or
+  Google's logos. `app/widgets.py`: cards, card grid, switches, setting rows.
+- `app/files.py`: `move_to_done`. After an upload from the queue is confirmed unlisted, its file moves to the same
+  subfolder of Done, never replacing anything (agreed with the user). Files picked from elsewhere are left alone.
+- `app/log.py`: `night_uploader.log` (gitignored), shown on the Log page. Log anything worth knowing, never secrets.
+- `app/youtube.py`: sign-in, channel, resumable uploads, status. Standard library only, no Qt; never prints or logs.
+  Private files it and the window write (gitignored): `token.json`, `upload_session.json`, `history.json`.
+- `Upload Test.pyw` / `app/upload_test.py`: the first, small upload window. `main.py` uses its `Worker`.
+- `docs/`: GitHub Pages site (homepage and privacy policy). Google's app settings link to both pages, so don't move or
+  rename them. Keep the privacy policy true to what the app does.
+
+## Windows notes
+
+- The wake task runs once, only while the user is logged in (`InteractiveToken`), and is not run late if missed.
+- `task_xml` stops the task after 10 minutes (`ExecutionTimeLimit` PT10M) and has a wake-test description. Both must
+  change before it is used for overnight uploads.
+- `sleep_pc()` returns only after the PC wakes again (False if Windows refused).
+- `slept_total()` compared before and after tells real sleep from the PC having been on.
+- `keep_awake(True)` also keeps the display on, which overnight work doesn't need.
+- Turning the logon screen after sleep on or off needs a one-time administrator prompt.
+
+## Status
+
+- Wake test: a real run passed on 31 Dec 2026 (slept 62 s, woke itself, task started 8 s late). Later edits (30 s
+  default, PC stays awake afterwards) were only tested with simulated sleep.
+- Google Cloud project: External user type, Desktop client. Key file is in the project root, gitignored, under the long
+  name Google gave it, so find it with `client_secret*.json`.
+- To confirm with the user: YouTube Data API v3 is enabled, and publishing status is "In production".
+
+## Google facts (checked against Google's docs, 31 Dec 2026)
+
+- Since 2 Nov 2026, uploads from unverified API projects are no longer locked to private, so no audit is needed for
+  that. Source: https://developers.google.com/youtube/v3/revision_history (older pages may still give the old rule).
+- Always set `status.privacyStatus="unlisted"`: leaving it out defaults to **public**. Read it back after upload.
+- Default limits: 100 `videos.insert` calls a day per project, in their own quota bucket. Most other calls share
+  10,000 units a day; playlist writes cost 50 each. Quotas reset at midnight Pacific Time.
+- Each channel also has a daily upload limit (`uploadLimitExceeded`), separate from the API quota. The API docs give no
+  number for it.
+- Videos: at most 256 GB or 12 hours, whichever is less. Over 15 minutes needs a phone-verified account.
+- A sign-in belongs to one channel. For a Brand Account channel, the Brand Account has to be picked at Google's sign-in,
+  and it's listed under its own name, which can differ from the channel's. Apps can't choose the channel themselves.
+- Titles: at most 100 characters, no `<` or `>`.
+- With "Testing" status, sign-ins expire after 7 days. Otherwise a refresh token can still stop working, e.g. if revoked
+  or unused for six months. The "unverified app" warning at sign-in is expected.
+- Resumable uploads: save the session URI, ask the server how much it has (308 + `Range` header) and carry on from the
+  next byte. Back off exponentially on 5xx errors.
+
+## Upload test (built)
+
+`Upload Test.pyw`: pick one short clip, sign in once in the browser (loopback redirect + PKCE), upload it as unlisted
+with a progress bar, confirm the status through the API, then show the link.
+
+- Request the `https://www.googleapis.com/auth/youtube` scope now, so playlists don't need a second sign-in.
+- Store the token in a gitignored file.
+- Only read the chosen clip.
+
+Pass = the link opens in a private browser window. Don't build the full app until this passes.
+
+## Ask the user before building the full app
+
+- Latest finish time (e.g. 6am), or run until the queue is empty?
+- If they start using the PC mid-upload, skip the sleep at the end?
+- Shrink during the day or overnight?
+- Keep or delete originals after upload?
+- What to do with copyright-claimed videos?
