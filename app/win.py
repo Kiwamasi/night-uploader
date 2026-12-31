@@ -37,14 +37,20 @@ def open_unshared(path):
 
 # ---------------------------------------------------------------- scheduled task
 
-def task_xml(when, exe, arguments, user, folder):
-    """A run-once task that wakes the PC. `when` is a local datetime."""
+def task_xml(when, exe, arguments, user, folder, daily=False):
+    """A task that wakes the PC, once or every day. `when` is a local datetime."""
+    what = "Wakes the PC for the Night Uploader wake test."
+    start = f"<StartBoundary>{when:%Y-%m-%dT%H:%M:%S}</StartBoundary><Enabled>true</Enabled>"
+    trigger, limit = f"<TimeTrigger>{start}</TimeTrigger>", "PT10M"
+    if daily:
+        what = "Wakes the PC to upload the Night Uploader queue."
+        trigger = (f"<CalendarTrigger>{start}<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>"
+                   "</CalendarTrigger>")
+        limit = "PT0S"  # no limit: a night's uploads take hours
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Wakes the PC for the Night Uploader wake test.</Description></RegistrationInfo>
-  <Triggers><TimeTrigger>
-    <StartBoundary>{when:%Y-%m-%dT%H:%M:%S}</StartBoundary><Enabled>true</Enabled>
-  </TimeTrigger></Triggers>
+  <RegistrationInfo><Description>{what}</Description></RegistrationInfo>
+  <Triggers>{trigger}</Triggers>
   <Principals><Principal id="Author">
     <UserId>{escape(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>
   </Principal></Principals>
@@ -55,7 +61,7 @@ def task_xml(when, exe, arguments, user, folder):
     <StartWhenAvailable>false</StartWhenAvailable>
     <Enabled>true</Enabled>
     <WakeToRun>true</WakeToRun>
-    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>{limit}</ExecutionTimeLimit>
     <Priority>5</Priority>
   </Settings>
   <Actions Context="Author"><Exec>
@@ -67,12 +73,13 @@ def task_xml(when, exe, arguments, user, folder):
 """
 
 
-def create_wake_task(name, when, script, *args):
+def create_wake_task(name, when, script, *args, daily=False):
     exe = Path(sys.executable)
     if exe.with_name("pythonw.exe").exists():
         exe = exe.with_name("pythonw.exe")
     user = f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
-    xml = task_xml(when, str(exe), subprocess.list2cmdline([str(script), *args]), user, str(Path(script).parent))
+    xml = task_xml(when, str(exe), subprocess.list2cmdline([str(script), *args]), user, str(Path(script).parent),
+                   daily)
     fd, path = tempfile.mkstemp(suffix=".xml")
     os.close(fd)
     try:
@@ -149,6 +156,28 @@ def clocks():
     return k.GetTickCount64() / 1000, awake.value / 1e7
 
 
+def since_wake():
+    """Seconds since the PC last woke from sleep, or None if it hasn't slept since it was started."""
+    now, woke = ctypes.c_ulonglong(), ctypes.c_ulonglong()
+    ctypes.WinDLL("kernelbase").QueryInterruptTime(ctypes.byref(now))
+    f = ctypes.WinDLL("powrprof").CallNtPowerInformation
+    f.argtypes = [ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG]
+    failed = f(14, None, 0, ctypes.byref(woke), 8)  # LastWakeTime
+    return None if failed or not woke.value else (now.value - woke.value) / 1e7
+
+
+class _LASTINPUT(ctypes.Structure):
+    _fields_ = [("Size", wintypes.UINT), ("Time", wintypes.DWORD)]
+
+
+def idle():
+    """Seconds since the mouse or keyboard was last used."""
+    last, ticks = _LASTINPUT(ctypes.sizeof(_LASTINPUT)), ctypes.windll.kernel32.GetTickCount
+    ticks.restype = wintypes.DWORD
+    ctypes.windll.user32.GetLastInputInfo(ctypes.byref(last))
+    return ((ticks() - last.Time) & 0xFFFFFFFF) / 1000
+
+
 def slept_total():
     total, awake = clocks()
     return total - awake
@@ -191,10 +220,10 @@ def sleep_pc():
     return bool(f(0, 0, 0))
 
 
-def keep_awake(on):
+def keep_awake(on, screen=True):
     f = ctypes.windll.kernel32.SetThreadExecutionState
     f.argtypes, f.restype = [wintypes.DWORD], wintypes.DWORD
-    f(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED if on else 0))
+    f(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0) | (ES_DISPLAY_REQUIRED if on and screen else 0))
 
 
 # ---------------------------------------------------------------- mouse

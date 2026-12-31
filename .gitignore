@@ -8,6 +8,9 @@ client_secret*
 token*
 credentials*
 
+# Shortcuts (they hold this PC's folder paths)
+*.lnk
+
 # Python and build output
 __pycache__/
 build/

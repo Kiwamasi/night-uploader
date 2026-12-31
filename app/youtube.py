@@ -311,11 +311,12 @@ def _note(path, new=False, **fields):
 
 
 def unfinished():
-    """-> {path: {"title", "description", "size", "sent", "channel", "video", "discard"}}, without the addresses
+    """-> {path: {"path", "file", "title", "description", "size", "sent", "channel", "video", "discard", "expired"}}
 
-    "video" is set once YouTube has all of it; "discard" if it was cancelled but isn't removed from YouTube yet.
+    "video" is set once YouTube has all of it; "discard" if it was cancelled but isn't removed from YouTube yet;
+    "expired" if check() found that YouTube no longer knows it. The sessions' addresses are left out.
     """
-    return {path: {k: v for k, v in record.items() if k != "uri"} for path, record in _read(SESSIONS).items()}
+    return {path: {"path": path, **{k: v for k, v in record.items() if k != "uri"}} for path, record in _read(SESSIONS).items()}
 
 
 def finished(path):
@@ -324,6 +325,22 @@ def finished(path):
         records = _read(SESSIONS)
         if records.pop(key(path), None):
             _write_private(SESSIONS, records)
+
+
+def check(path):
+    """Ask YouTube how a paused upload is, and note the answer -> "ready", "finished", "expired" or "" (none)"""
+    record = _read(SESSIONS).get(key(path))
+    if not record or record.get("discard"):
+        return ""
+    if record.get("video"):
+        return "finished"
+    state, value = _state(record["uri"], record["size"])
+    with _sessions_lock:
+        if _read(SESSIONS).get(key(path), {}).get("uri") != record["uri"]:
+            return ""  # it was started again meanwhile
+        _note(path, **({"video": value, "sent": record["size"]} if state == "done" else
+                       {"sent": value, "expired": False} if state == "open" else {"expired": True}))
+    return {"done": "finished", "open": "ready", "gone": "expired"}[state]
 
 
 def mark_discard(path):

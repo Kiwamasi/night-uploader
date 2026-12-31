@@ -1,7 +1,10 @@
 """The look: YouTube-like dark colours, fonts, icons and the logo (our own, not YouTube's)."""
+from pathlib import Path
+
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
-    QColor, QFont, QFontDatabase, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPixmap, QPolygonF,
+    QColor, QFont, QFontDatabase, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap,
+    QRadialGradient,
 )
 
 BG, RAISED, CHIP, HOVER = "#0f0f0f", "#181818", "#272727", "#3f3f3f"
@@ -93,27 +96,50 @@ def icon(name, color=TEXT, size=20):
     return QIcon(picture)
 
 
-def logo(size=28):
-    """A crescent moon with an upload arrow on a rounded square."""
-    s = size * 4
+def draw_logo(s):
+    """The logo, s pixels wide: a crescent moon cradling an upload arrow in a red night sky."""
     picture = QPixmap(s, s)
     picture.fill(Qt.transparent)
     p = QPainter(picture)
     p.setRenderHint(QPainter.Antialiasing)
     p.setPen(Qt.NoPen)
-    shade = QLinearGradient(0, 0, s, s)
-    shade.setColorAt(0, QColor("#ff4d5e"))
-    shade.setColorAt(1, QColor("#a3123f"))
-    p.setBrush(shade)
-    p.drawRoundedRect(QRectF(0, 0, s, s), s * .28, s * .28)
+    p.scale(s / 256, s / 256)  # draw on a 256x256 canvas
+    tile = QPainterPath()
+    tile.addRoundedRect(QRectF(6, 6, 244, 244), 60, 60)
+    p.setClipPath(tile)
+    sky = QLinearGradient(30, 0, 200, 256)
+    for at, c in ((0, "#ff5468"), (.45, "#d3204c"), (1, "#5c0d36")):
+        sky.setColorAt(at, QColor(c))
+    p.fillPath(tile, sky)
+    if s >= 48:  # details that would only be smudges on a small icon
+        glow = QRadialGradient(118, 138, 130)
+        glow.setColorAt(0, QColor(255, 225, 205, 85))
+        glow.setColorAt(1, QColor(255, 225, 205, 0))
+        p.fillPath(tile, glow)
+        for x, y, r, light in ((52, 52, 4.5, 230), (92, 34, 2.8, 170), (222, 172, 3.6, 210), (206, 214, 2.6, 150),
+                               (34, 98, 2.6, 150)):
+            p.setBrush(QColor(255, 255, 255, light))
+            p.drawEllipse(QPointF(x, y), r, r)
     moon, bite = QPainterPath(), QPainterPath()
-    moon.addEllipse(QRectF(s * .16, s * .16, s * .68, s * .68))
-    bite.addEllipse(QRectF(s * .36, s * .08, s * .60, s * .60))
+    moon.addEllipse(QRectF(36, 46, 172, 172))
+    bite.addEllipse(QRectF(88, 22, 150, 150))
+    cream = QLinearGradient(50, 60, 160, 220)
+    cream.setColorAt(0, QColor("#ffffff"))
+    cream.setColorAt(1, QColor("#ffdccb"))
+    p.fillPath(moon.subtracted(bite), cream)
+    arrow = QPainterPath(QPointF(164, 48))
+    for x, y in ((206, 96), (178, 96), (178, 144), (150, 144), (150, 96), (122, 96)):
+        arrow.lineTo(x, y)
+    arrow.closeSubpath()
+    p.setPen(QPen(QColor("white"), 7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     p.setBrush(QColor("white"))
-    p.drawPath(moon.subtracted(bite))
-    p.drawPolygon(QPolygonF([QPointF(s * .66, s * .20), QPointF(s * .82, s * .39), QPointF(s * .50, s * .39)]))
-    p.drawRect(QRectF(s * .61, s * .37, s * .10, s * .19))
+    p.drawPath(arrow)
     p.end()
+    return picture
+
+
+def logo(size=28):
+    picture = draw_logo(size * 4)
     picture.setDevicePixelRatio(4)
     return picture
 
@@ -127,4 +153,4 @@ def apply(app):
         pal.setColor(role, QColor(c))
     app.setPalette(pal)
     app.setStyleSheet(QSS)
-    app.setWindowIcon(QIcon(logo(64)))
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.ico"))))

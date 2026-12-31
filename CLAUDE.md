@@ -1,7 +1,7 @@
 # Night Uploader
 
 A Windows app that archives the user's own gameplay to their own YouTube channel overnight. In development:
-the window, uploading one video or the whole queue, and the wake test work; the nightly run isn't built.
+uploading, the overnight run and the wake test are built; shrinking, playlists and automatic titles aren't.
 
 ## Rules
 
@@ -14,14 +14,14 @@ the window, uploading one video or the whole queue, and the wake test work; the 
   state files or videos. Resumable-upload session URIs count as secrets too. Keep private details out of this file.
 - `..\Video Cutter` is a separate project: read only.
 
-## Planned behaviour (not built)
+## Planned behaviour (built, except shrinking and playlists in step 4)
 
 1. The user sets a wake time. Task Scheduler wakes the PC from sleep.
 2. If the PC was already on, assume it's in use and skip tonight.
 3. Check a queue folder. If it's empty, go back to sleep.
 4. For each video: shrink to 720p with ffmpeg, upload as **unlisted**, add it to that game's playlist, move the
    original out of the queue.
-5. Always sleep when done.
+5. Sleep when done, unless the user has started using the PC (their choice on the Schedule page).
 
 Titles are automatic (game, date, part). The home upload speed is the bottleneck, so file size matters most.
 
@@ -39,12 +39,17 @@ which makes the recordings. Its exports are lossless and large by default; it ca
 - `app/wake_test.py`: `SetupWindow` starts the test and sleeps the PC; the scheduled task reopens the script with
   `--woke`, which shows `WokeWindow`. They share `wake_test_state.json` and `wake_test_log.txt` (gitignored).
 - `Night Uploader.pyw` / `app/main.py`: the app's window (`Window`): Queue, Summary (uploading now, up next, history), Schedule, PC check,
-  Log and Settings in the sidebar; Upload opens from a queue card or the top bar. Schedule choices are saved in QSettings but nothing uses them yet; pages for unbuilt features must
-  say so. Uploading and the schedule stay off until
+  Log and Settings in the sidebar; Upload opens from a queue card or the top bar. Choices for unbuilt features are saved in QSettings and labelled "Not used yet". Uploading and the schedule stay off until
   a Queue and a Done folder are both chosen (`folders_ready`). Subfolders of the queue folder count as games. Uploads are off until the user confirms the
   channel (`right_channel`), and `youtube.upload` checks it again with YouTube each time.
+- `app/night.py`: the overnight run. Windows' daily task "Night Uploader" starts `Night Uploader.pyw --night`; `main()`
+  passes that on to the window if one is already open (`QLocalServer`), else opens one. `why_not` skips the night unless
+  the PC woke within `JUST_WOKE` seconds (`win.since_wake`). `Night` then waits for the network, starts the window's own
+  queue run, and sleeps the PC after a countdown unless someone is there (`win.idle`).
 - `app/theme.py`: colours, style sheet, icons (Windows' icon font), logo. YouTube-like, but never YouTube's or
   Google's logos. `app/widgets.py`: cards, card grid, switches, setting rows.
+- `tools/make_icon.py` writes `app/icon.ico` from `theme.draw_logo`; run it after changing the drawing.
+  `tools/create_shortcut.ps1` makes the Windows shortcut (gitignored).
 - `app/files.py`: `move_to_done`. After an upload from the queue is confirmed unlisted, its file moves to the same
   subfolder of Done, never replacing anything (agreed with the user). Files picked from elsewhere are left alone.
 - `app/log.py`: `night_uploader.log` (gitignored), shown on the Log page. Log anything worth knowing, never secrets.
@@ -72,15 +77,17 @@ which makes the recordings. Its exports are lossless and large by default; it ca
   isn't confirmed unlisted.
 - The run (`Window.all_clicked`, `step`) skips files changed in the last 2 minutes and ones the user cancelled.
 - YouTube can fail or reject a video after accepting it, so `tidy` re-checks the last 7 days' uploads.
+- `tidy` also asks YouTube about paused uploads (`youtube.check`): ready, finished or expired. Never ask about the one
+  that's being sent. One that expired after everything was sent may have become a video, so the queue run leaves it.
 
 ## Windows notes
 
 - The wake task runs once, only while the user is logged in (`InteractiveToken`), and is not run late if missed.
-- `task_xml` stops the task after 10 minutes (`ExecutionTimeLimit` PT10M) and has a wake-test description. Both must
-  change before it is used for overnight uploads.
+- `create_wake_task(daily=True)` makes the overnight task: every day, no time limit. The wake test's runs once and is
+  stopped after 10 minutes.
 - `sleep_pc()` returns only after the PC wakes again (False if Windows refused).
 - `slept_total()` compared before and after tells real sleep from the PC having been on.
-- `keep_awake(True)` also keeps the display on, which overnight work doesn't need.
+- `keep_awake(True)` also keeps the display on; pass `screen=False` for overnight work.
 - Turning the logon screen after sleep on or off needs a one-time administrator prompt.
 
 ## Status

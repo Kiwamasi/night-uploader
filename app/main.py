@@ -1,7 +1,5 @@
-"""Night Uploader's window.
-
-Working: uploading one video or the whole queue, pausing and cancelling, the summary, the account, and the PC check.
-The nightly run isn't built: its choices are saved for when it is, and the pages say so.
+"""Night Uploader's window: the queue, uploading one video or all of them, pausing and cancelling, the summary, the
+overnight schedule (see night.py), the account and the PC check. Choices that aren't used yet say so.
 """
 import concurrent.futures
 import datetime as dt
@@ -16,6 +14,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, Qt, QTime, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPainter, QPainterPath, QPixmap
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPlainTextEdit, QProgressBar, QStackedWidget, QTextEdit, QTimeEdit, QVBoxLayout, QWidget,
@@ -23,6 +22,7 @@ from PySide6.QtWidgets import (
 
 import files
 import log
+import night
 import theme
 import wake_test
 import win
@@ -35,7 +35,7 @@ from widgets import (
 APP_NAME = "Night Uploader"
 HISTORY = youtube.ROOT / "history.json"  # private; .gitignore covers it
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".m4v", ".ts", ".flv", ".avi", ".webm")
-NIGHT_SOON = "Not running yet"
+PIPE = "NightUploader.App"  # how a second start reaches the window that's already open
 NEXT_SHOWN = 5  # videos listed under Up next
 RECENT = 120    # seconds a file must have been left alone before the queue uploads it by itself
 TIDY_EVERY = 10 * 60 * 1000  # ms between looking at how recent uploads are doing
@@ -124,6 +124,7 @@ class Window(QMainWindow):
     looked = Signal(str, float, bytes)  # path, length, picture
     removed = Signal(str, object)       # path, what remove() returned
     checked = Signal(object, object)    # video ids asked about, {id: status}
+    health = Signal(object)             # {path of a paused upload: what check() said, or "failed"}
 
     def __init__(self):
         super().__init__()
@@ -142,11 +143,17 @@ class Window(QMainWindow):
         self.back = concurrent.futures.ThreadPoolExecutor(max_workers=1)  # small YouTube jobs beside an upload
         self.removed.connect(self.on_removed)
         self.checked.connect(self.on_checked)
+        self.health.connect(self.on_health)
+        self.paused_health = {}
         self.run = None         # uploading the whole queue: {"stop", "failed", "done"}
         self.run_text = ""
         self.paused_run = ""    # the upload that was paused during such a run
         self.unfinished, self.paused_rows, self.resume_btns = youtube.unfinished(), [], []
         self.removing, self.told = set(), set()
+
+        self.overnight = night.Night(self)
+        self.schedule_timer = QTimer(self, interval=700, singleShot=True)  # typing a time changes it several times
+        self.schedule_timer.timeout.connect(self.set_schedule)
 
         self.pages, self.nav = QStackedWidget(), QButtonGroup(self)
         root = QWidget()
@@ -181,6 +188,8 @@ class Window(QMainWindow):
         self.tidy_timer = QTimer(self, interval=TIDY_EVERY)
         self.tidy_timer.timeout.connect(self.tidy)
         self.tidy_timer.start()
+        if self.night.isChecked():
+            self.set_schedule()  # in case the app's folder has moved
         if youtube.signed_in():
             self.check_account()
 
@@ -329,9 +338,8 @@ class Window(QMainWindow):
                           button("Refresh", self.load_queue, icon="refresh"), self.all_btns[0]))
         self.tonight = label("", wrap=True)
         box.addWidget(self.setup_box())
-        box.addWidget(panel(row(label("Tonight", "h2"), label(NIGHT_SOON, "soon"), None,
-                                button("Schedule", lambda: self.go("schedule"), "link")), self.tonight, label(ASLEEP, "dim", wrap=True),
-                            spacing=4))
+        box.addWidget(panel(row(label("Tonight", "h2"), None, button("Schedule", lambda: self.go("schedule"), "link")),
+                            self.tonight, label(ASLEEP, "dim", wrap=True), spacing=4))
         self.queue_empty = label("", "dim", wrap=True)
         self.queue_grid = CardGrid()
         box.addWidget(self.queue_empty)
@@ -547,7 +555,7 @@ class Window(QMainWindow):
         self.now_bar.setValue(0)
         self.show_next()
         self.look(str(path))
-        win.keep_awake(True)
+        self.stay_awake()
         self.start(job, self.on_uploaded, self.say_upload)
 
     def upload_job(self, path, title, description, size):
@@ -626,13 +634,26 @@ class Window(QMainWindow):
         """What's known about path's unfinished upload, or None."""
         return self.unfinished.get(youtube.key(path)) if path else None
 
-    @staticmethod
-    def paused_text(record):
+    def paused_text(self, record):
+        """How an unfinished upload is doing."""
+        path = record["path"]
         if record.get("discard"):
             return "Cancelled. Not removed from YouTube yet."
+        try:
+            info = Path(path).stat()
+            changed = record["file"][:2] != [info.st_size, info.st_mtime_ns]
+        except OSError:
+            changed = False  # it's missing, which is said elsewhere
+        if changed:
+            return "The file has changed since, so it starts again from 0%"
         if record.get("video"):
             return "Uploaded, not checked yet"
-        return f"Paused at {record['sent'] * 100 // record['size']}%"
+        if record.get("expired"):
+            return ("Expired on YouTube, but it may have finished first. Look in YouTube Studio before resuming"
+                    if record["sent"] >= record["size"] else "Expired on YouTube. Resume starts it again from 0%")
+        return f"Paused at {record['sent'] * 100 // record['size']}%" + {
+            "ready": "  ·  Checked, ready to resume", "failed": "  ·  Couldn't check it with YouTube"}.get(
+                self.paused_health.get(path), "")
 
     def as_listed(self, path):
         """path as the queue has it, which can be another way of writing the same place."""
@@ -737,12 +758,18 @@ class Window(QMainWindow):
         return text
 
     def tidy(self):
-        """Finish removing cancelled uploads, and see how YouTube got on with recent ones."""
+        """Finish removing cancelled uploads, and check paused and recent ones with YouTube."""
         if not self.right_channel():
+            if not self.channel and not self.worker and youtube.signed_in():
+                self.check_account()  # it couldn't be reached before; this comes back here if it works
             return
         for path, record in youtube.unfinished().items():
             if record.get("discard") and path != self.uploading and record.get("channel") in ("", self.channel["id"]):
                 self.remove_later(path)
+        paused = [path for path, record in youtube.unfinished().items() if not record.get("discard")
+                  and record.get("channel") in ("", self.channel["id"])]
+        if paused:
+            self.back.submit(self.check_paused, paused)
         now = dt.datetime.now()
         ids = [e["id"] for e in load_history()
                if 120 < (now - dt.datetime.fromisoformat(e["when"])).total_seconds() < WATCHED * 86400]
@@ -755,6 +782,35 @@ class Window(QMainWindow):
             except (youtube.YouTubeError, RuntimeError):  # next time, then; or the window has gone
                 pass
         self.back.submit(job)
+
+    def check_paused(self, paths):
+        """Runs off the window's thread."""
+        found = {}
+        for path in paths:
+            if self.uploading and youtube.key(self.uploading) == path:
+                continue  # asking could disturb it
+            try:
+                found[path] = youtube.check(path)
+            except Exception:
+                found[path] = "failed"
+        try:
+            self.health.emit(found)
+        except RuntimeError:  # the window has gone
+            pass
+
+    def on_health(self, found):
+        for path, state in found.items():
+            before, record = self.paused_health.get(path), youtube.unfinished().get(path)
+            self.paused_health[path] = state
+            if state and record and state != before:
+                name = Path(path).name
+                log.add(f"{name}: {self.paused_text(record)}.", log.PROBLEM if state in ("failed", "expired") else log.INFO)
+        if found:
+            self.load_queue()
+            record = self.record(self.path)
+            if record and not self.uploading and not self.link:
+                self.bar.setValue(0 if record.get("expired") else int(record["sent"] / record["size"] * 1000))
+                self.status.setText(self.paused_text(record))
 
     def on_checked(self, ids, found):
         changed = False
@@ -784,9 +840,17 @@ class Window(QMainWindow):
     def waiting(self):
         """What the queue uploads next: paused ones, then the oldest."""
         skipped = self.skipped()
-        found = [(f, d) for f, d in self.queue_files if str(f) != self.uploading and str(f) not in skipped
-                 and not (self.record(f) or {}).get("discard")]
+        found = []
+        for f, details in self.queue_files:
+            record = self.record(f) or {}
+            unsure = record.get("expired") and record["sent"] >= record["size"]  # could upload it twice
+            if str(f) != self.uploading and str(f) not in skipped and not record.get("discard") and not unsure:
+                found.append((f, details))
         return sorted(found, key=lambda x: not self.record(x[0]))
+
+    def anything_to_do(self):
+        self.load_queue()
+        return bool(self.waiting())
 
     def all_clicked(self):
         if self.run:
@@ -881,6 +945,7 @@ class Window(QMainWindow):
             self.say_upload("Paused. Resume carries on where it stopped." if self.record(self.path) else
                             "Stopped before anything was sent.")
             log.add(f"Paused {self.path.name}.")
+            self.paused_health.pop(youtube.key(path), None)
             if self.run:
                 self.paused_run = path
                 self.end_run("Paused. Resume carries on with the queue." if self.record(self.path) else "Stopped.")
@@ -920,6 +985,9 @@ class Window(QMainWindow):
     def summary_page(self):
         area, box = scroll_page()
         box.addWidget(label("Summary", "h1"))
+        self.night_text, self.stay_btn = label("", wrap=True), button("Stay awake", self.stay_clicked)
+        self.night_box = panel(row(label("Overnight run", "h2"), None, self.stay_btn), self.night_text)
+        box.addWidget(self.night_box)
         self.now_idle = label("Nothing is uploading.", "dim")
         self.now_thumb = Thumb()
         self.now_thumb.setFixedSize(240, 135)
@@ -1061,36 +1129,83 @@ class Window(QMainWindow):
 
     def schedule_page(self):
         area, box = scroll_page()
-        box.addLayout(row(label("Schedule", "h1"), label(NIGHT_SOON, "soon"), None))
-        box.addWidget(label("The nightly run isn't built yet, so nothing here wakes your PC or uploads anything. "
-                            "Your choices are saved and will be used when it is.", "dim", wrap=True))
+        box.addWidget(label("Schedule", "h1"))
         box.addWidget(self.setup_box())
-        self.night = Switch(self.settings.value("night_on", False, type=bool))
-        self.night.toggled.connect(lambda on: (self.settings.setValue("night_on", on), self.refresh(),
-                                           log.add(f"Schedule: overnight uploading switched {'on' if on else 'off'}")))
+        self.night = Switch(self.settings.value("overnight", False, type=bool))
+        self.night.clicked.connect(self.night_clicked)
         self.wake_time = self.time("wake_time", "02:00")
+        self.wake_time.timeChanged.connect(lambda _t: self.schedule_timer.start())
         self.finish = self.combo("finish", (("queue", "When the queue is empty"), ("time", "At a set time")), "queue")
         self.finish_time = self.time("finish_time", "06:00")
+        self.schedule_note = label("", "dim", wrap=True)
         when = panel(
             label("When", "h2"),
             setting("Upload overnight", "Wake the PC from sleep, upload the queue, then sleep again.", self.night),
+            self.schedule_note,
             setting("Wake at", ASLEEP + " If it's already on, that night is skipped.", self.wake_time),
-            setting("Finish", "", self.finish), setting("Finish by", "Only used with a set time.", self.finish_time))
-        what = panel(
-            label("What happens", "h2"),
+            setting("Finish", "", self.finish),
+            setting("Finish by", "Only used with a set time. An upload that isn't done is paused, and carries on the "
+                    "next night.", self.finish_time),
+            setting("If you use the PC during a run", "", self.combo(
+                "in_use", (("stay", "Keep uploading, don't sleep after"), ("sleep", "Sleep when done anyway")), "stay")))
+        later = panel(
+            row(label("Later", "h2"), label("Not used yet", "soon"), None),
             setting("Shrink to 720p", "Video Cutter can already export 720p, so those files don't need it.",
                     self.combo("shrink", (("needed", "Only videos above 720p"), ("never", "Never")), "needed")),
-            setting("Originals after upload", "", self.combo(
+            setting("Originals after upload", "For now they always move to the Done folder.", self.combo(
                 "originals", (("keep", "Move to the Done folder"), ("recycle", "Send to the Recycle Bin")), "keep")),
-            setting("If you use the PC during a run", "", self.combo(
-                "in_use", (("stay", "Keep uploading, don't sleep after"), ("sleep", "Sleep when done anyway")), "stay")),
             setting("Copyright claims", "", self.combo(
                 "claims", (("flag", "Leave the video up and flag it"), ("ignore", "Do nothing")), "flag")))
-        self.plan = (when, what)
+        self.plan = (when, later)
         for w in self.plan:
             box.addWidget(w)
         box.addStretch()
         return area
+
+    def night_clicked(self):
+        on = self.night.isChecked()
+        if on and win.wake_timers_state() in (0, 2):
+            if QMessageBox.question(
+                    self, APP_NAME, "Windows is set to ignore wake timers, so the PC can't wake itself.\n\n"
+                    "Turn on \"Allow wake timers\" in your power plan (plugged in)?") != QMessageBox.Yes:
+                self.night.setChecked(False)
+                return
+            if not win.enable_wake_timers():
+                self.night.setChecked(False)
+                self.schedule_note.setText("Couldn't turn on wake timers. Search Windows for \"Edit power plan\", then "
+                                           "Change advanced power settings > Sleep > Allow wake timers.")
+                return
+            log.add("Turned on \"Allow wake timers\" in the power plan.")
+        self.settings.setValue("overnight", on)
+        log.add(f"Schedule: overnight uploading switched {'on' if on else 'off'}")
+        self.set_schedule()
+
+    def set_schedule(self):
+        """Make Windows' scheduled wake-up match the switch and the time."""
+        self.schedule_timer.stop()
+        on, at = self.night.isChecked(), self.wake_time.text()
+        try:
+            night.schedule(on, at)
+            self.schedule_note.setText(
+                f"Windows will wake the PC every day at {at}. Put it to sleep, don't shut it down, and stay signed in to "
+                "Windows (locked is fine)." if on else "")
+        except Exception as e:  # Windows' own words, which hold nothing private
+            log.problem(f"Couldn't schedule the overnight run: {e}")
+            self.schedule_note.setText(f"Windows refused to schedule it: {e}")
+            self.night.setChecked(False)
+            self.settings.setValue("overnight", False)
+        self.refresh()
+
+    def stay_clicked(self):
+        self.overnight.stay = True
+        self.overnight.tick()
+
+    def show_night(self):
+        text, running = self.overnight.status(), bool(self.overnight.phase)
+        self.night_text.setText(text)
+        self.night_box.setVisible(bool(text))
+        self.stay_btn.setVisible(running)
+        self.stay_btn.setEnabled(not self.overnight.stay)
 
     # ------------------------------------------------------------ PC check
     def check_page(self):
@@ -1240,7 +1355,7 @@ class Window(QMainWindow):
             self.worker.deleteLater()
             uploading = self.uploading
             self.worker, self.uploading = None, ""
-            win.keep_awake(False)
+            self.stay_awake()
             if error:
                 says("Cancelled." if error == "cancelled" else error)
                 what = "Upload" if uploading else "Sign-in"
@@ -1259,6 +1374,11 @@ class Window(QMainWindow):
         self.worker.done.connect(done)
         self.worker.start()
         self.refresh()
+
+    def stay_awake(self):
+        """Keep the PC awake during uploads and overnight runs; overnight the screen may stay off."""
+        overnight = bool(self.overnight.phase)
+        win.keep_awake(bool(self.uploading) or overnight, screen=not overnight)
 
     def refresh(self):
         busy, title = self.worker is not None, youtube.clean_title(self.title.text())
@@ -1305,11 +1425,14 @@ class Window(QMainWindow):
             self.big_avatar.setPixmap(theme.icon("person", theme.DIM, 64).pixmap(64, 64))
         self.finish_time.setEnabled(self.finish.currentData() == "time")
         end = f"by {self.finish_time.text()}" if self.finish.currentData() == "time" else "once the queue is empty"
-        self.tonight.setText("Choose your Queue and Done folders first." if not ready else f"Planned: wake at {self.wake_time.text()}, finish {end}." if self.night.isChecked() else
+        self.tonight.setText("Choose your Queue and Done folders first." if not ready else 
+                             "Confirm your channel first, or nothing will be uploaded." if self.night.isChecked() and not self.settings.value("channel_id", "") else
+                             f"The PC wakes at {self.wake_time.text()}, uploads the queue and finishes {end}." if self.night.isChecked() else
                              "Overnight uploading is off. Upload all does the queue now, or click a video to upload just that one.")
 
     def show_buttons(self):
         """Pause, Cancel upload, Resume and Upload all, as things stand."""
+        self.show_night()
         busy, ready = self.worker is not None, self.folders_ready() and self.right_channel()
         can_stop = bool(self.uploading and busy and not self.worker.stopped and not self.worker.final)
         record = self.record(self.path)
@@ -1332,6 +1455,10 @@ class Window(QMainWindow):
             e.ignore()
             return
         self.tidy_timer.stop()
+        self.overnight.timer.stop()
+        self.overnight.phase = ""
+        if self.schedule_timer.isActive():
+            self.set_schedule()
         self.run = None
         if self.worker:
             self.worker.stop("close", force=True)
@@ -1346,15 +1473,64 @@ class Window(QMainWindow):
         e.accept()
 
 
+def reach_open_window(message):
+    """Pass message to the app if it's already open -> whether it was."""
+    pipe = QLocalSocket()
+    pipe.connectToServer(PIPE)
+    if not pipe.waitForConnected(1000):
+        return False
+    pipe.write(message)
+    pipe.waitForBytesWritten(1000)
+    pipe.waitForDisconnected(3000)
+    return True
+
+
+def listen(window):
+    server = QLocalServer(window)
+    server.setSocketOptions(QLocalServer.UserAccessOption)
+
+    def heard():
+        pipe = server.nextPendingConnection()
+
+        def read():
+            message = bytes(pipe.readAll())
+            pipe.disconnectFromServer()
+            if message == b"night":
+                window.overnight.start()
+            else:
+                window.setWindowState(window.windowState() & ~Qt.WindowMinimized)
+                window.show()
+                window.raise_()
+                window.activateWindow()
+        pipe.readyRead.connect(read)
+        pipe.disconnected.connect(pipe.deleteLater)
+        if pipe.bytesAvailable():
+            read()
+    server.newConnection.connect(heard)
+    server.listen(PIPE)
+    return server
+
+
 def main():
     if sys.platform == "win32":  # our own taskbar icon instead of Python's
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("NightUploader.App")
     sys.excepthook = log.crash
     app = QApplication(sys.argv)
+    at_night = "--night" in sys.argv
+    if reach_open_window(b"night" if at_night else b"show"):
+        return
+    if at_night:
+        why = night.why_not(QSettings("NightUploader", "NightUploader"))
+        if why:  # don't pop up while someone is using the PC
+            log.add(f"Overnight run skipped: {why}")
+            return
     theme.apply(app)
     window = Window()
+    listen(window)
     window.show()
+    if at_night:
+        window.overnight.start()
     app.exec()
 
 
