@@ -38,8 +38,15 @@ def why_not(settings):
     """Why tonight's run shouldn't happen, or ""."""
     if not settings.value("overnight", False, type=bool):
         return "overnight uploading is off."
+    if already_on() and not settings.value("even_if_on", False, type=bool):
+        return "the PC was already on."
+    return ""
+
+
+def already_on():
+    """Whether the PC was on before the set time, rather than woken for it."""
     woke = win.since_wake()
-    return "" if woke is not None and woke < JUST_WOKE else "the PC was already on."
+    return woke is None or woke >= JUST_WOKE
 
 
 class Night(QObject):
@@ -47,15 +54,19 @@ class Night(QObject):
         super().__init__(window)
         self.window, self.settings = window, window.settings
         self.phase, self.stay = "", False   # "" (not running), "start", "run" or "sleep"
+        self.was_on = False                 # the PC was already on, so someone may be using it
         self.timer = QTimer(self, interval=1000)
         self.timer.timeout.connect(self.tick)
 
     def start(self):
-        why = "it's already running." if self.phase else why_not(self.settings)
+        was_on = already_on()
+        why = "it's already running." if self.phase else why_not(self.settings) or (
+            "the queue is already uploading." if was_on and self.window.run else "")
         if why:
             log.add(f"Overnight run skipped: {why}")
             return
-        self.phase, self.stay, self.time_up, self.tried = "start", False, False, 0
+        self.phase, self.stay, self.time_up, self.tried = "start", was_on, False, 0
+        self.was_on = was_on
         self.began, self.clock = dt.datetime.now(), time.monotonic()
         self.finish_at = None
         if self.settings.value("finish", "queue") == "time":
@@ -63,7 +74,8 @@ class Night(QObject):
             self.finish_at = self.began.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if self.finish_at <= self.began:
                 self.finish_at += dt.timedelta(days=1)
-        log.add("Overnight run: the PC was woken to upload the queue." +
+        log.add(("Overnight run: the PC was already on. Uploading the queue anyway." if was_on else
+                 "Overnight run: the PC was woken to upload the queue.") +
                 (f" Finishing by {self.finish_at:%H:%M}." if self.finish_at else ""))
         self.window.stay_awake()
         self.window.go("summary")
@@ -100,7 +112,7 @@ class Night(QObject):
         if w.uploading:  # the PC was put to sleep during an upload
             if not w.run:
                 w.all_clicked()
-            self.phase = "run"
+            self.going()
         elif w.worker:
             pass  # still checking the sign-in
         elif not w.folders_ready():
@@ -108,8 +120,8 @@ class Night(QObject):
         elif not w.anything_to_do():
             self.wind_down("Nothing to upload.")
         elif w.right_channel():
-            self.phase = "run"
             w.all_clicked()
+            self.going()
         elif w.channel:
             self.wind_down("Stopped: the sign-in isn't for the channel you confirmed.")
         elif not youtube.signed_in():
@@ -120,6 +132,11 @@ class Night(QObject):
             self.tried = time.monotonic()
             w.check_account()
 
+    def going(self):
+        self.phase = "run"
+        if self.was_on and self.window.uploading:  # not if there was nothing ready to send
+            self.window.tell_running()
+
     def wind_down(self, text):
         self.phase, self.sleep_from, self.text = "sleep", time.monotonic(), text
         self.settings.setValue("last_night", f"{self.began:%d %b, %H:%M} to {dt.datetime.now():%H:%M}. {text}")
@@ -129,7 +146,8 @@ class Night(QObject):
         if self.stay or self.settings.value("in_use", "stay") == "stay" and (
                 self.someone_there(self.clock + GRACE) or self.someone_there(self.sleep_from)):
             self.end()
-            log.add("Overnight run: over. The PC stays on, because you're using it.")
+            log.add("Overnight run: over. The PC stays on, because " +
+                    ("it was already on." if self.was_on else "you're using it."))
         elif self.left() <= 0:
             self.end()
             if self.shuts_down():

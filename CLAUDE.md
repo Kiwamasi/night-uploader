@@ -17,7 +17,8 @@ uploading, the overnight run and the wake test are built; playlists and automati
 ## Planned behaviour (built, except playlists in step 4)
 
 1. The user sets a wake time. Task Scheduler wakes the PC from sleep.
-2. If the PC was already on, assume it's in use and skip tonight.
+2. If the PC was already on, assume it's in use and skip tonight, unless the setting `even_if_on` is on: then upload
+   anyway, tell the user (`Window.tell_running`: notification, flashing taskbar button) and always leave the PC on.
 3. Check a queue folder. If it's empty, go back to sleep.
 4. For each video (Video Cutter does any shrinking, not this app): upload as **unlisted**, add it to that game's playlist, move the
    original out of the queue.
@@ -46,7 +47,7 @@ which makes the recordings. Its exports are lossless and large by default; it ca
   folder inside, except Done.
 - `app/night.py`: the overnight run. Windows' daily task "Night Uploader" starts `Night Uploader.pyw --night`; `main()`
   passes that on to the window if one is already open (`QLocalServer`, which has to confirm it), else opens one. `why_not` skips the night unless
-  the PC woke within `JUST_WOKE` seconds (`win.since_wake`). `Night` then waits for the network, starts the window's own
+  the PC woke within `JUST_WOKE` seconds (`already_on`) or `even_if_on` is set. `Night` then waits for the network, starts the window's own
   queue run, and sleeps the PC after a countdown unless someone is there (`win.idle`).
 - `app/theme.py`: colours, style sheet, icons (Windows' icon font), logo. YouTube-like, but never YouTube's or
   Google's logos. `app/widgets.py`: cards, card grid, switches, setting rows.

@@ -41,7 +41,9 @@ On the Schedule page, set a time and switch on **Upload overnight**. Every day a
 uploads the queue, and the PC goes back to sleep, or shuts down if you choose that.
 
 - The PC must be asleep, not shut down, and you must be signed in to Windows. Locked is fine.
-- If the PC was already on, that night is skipped. If you start using it during a run, it stays on afterwards.
+- If the PC was already on, that night is skipped, unless you switch on **Upload even if the PC is on**. Then the queue
+  uploads anyway: a notification and a flashing taskbar button tell you, and the PC stays on afterwards.
+- If you start using the PC during a run, it stays on afterwards, unless you choose otherwise.
 - It can finish when the queue is empty, or at a set time: choose whether an upload that isn't done
   then is paused until the next night, or finished first.
 - After shutting down, the PC can't wake itself for the next night until you turn it on and put it to sleep again.

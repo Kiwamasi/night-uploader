@@ -1422,6 +1422,10 @@ class Window(QMainWindow):
         self.pause_finish.clicked.connect(lambda: (
             self.settings.setValue("pause_at_finish", self.pause_finish.isChecked()),
             log.add(f"Schedule: pause at the finish time switched {'on' if self.pause_finish.isChecked() else 'off'}")))
+        self.even_if_on = Switch(self.settings.value("even_if_on", False, type=bool))
+        self.even_if_on.clicked.connect(lambda: (
+            self.settings.setValue("even_if_on", self.even_if_on.isChecked()),
+            log.add(f"Schedule: upload even if the PC is on switched {'on' if self.even_if_on.isChecked() else 'off'}")))
         self.schedule_note = label("", "dim", wrap=True)
         when = panel(
             label("When", "h2"),
@@ -1430,7 +1434,10 @@ class Window(QMainWindow):
             setting("Pause at the finish time", "On: a video still uploading then is paused, and the run ends. It "
                     "carries on the next night, or starts again if YouTube has let it expire. Off: that video is finished "
                     "first.", self.pause_finish),
-            setting("Wake at", ASLEEP + " If it's already on, that night is skipped.", self.wake_time),
+            setting("Wake at", ASLEEP, self.wake_time),
+            setting("Upload even if the PC is on", "On: if the PC is already on at that time, the queue uploads anyway. A "
+                    "notification and a flashing taskbar button tell you, and the PC stays on afterwards. Off: that night is "
+                    "skipped.", self.even_if_on),
             setting("Finish", "", self.finish),
             setting("Finish by", "Type a time to finish by it. No new video starts after this.", self.finish_time),
             setting("When it's finished", "After shutting down, the PC can't wake itself for the next night: turn it on and "
@@ -1650,6 +1657,15 @@ class Window(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def tell_running(self):
+        """The overnight run started while the PC was on: say so without getting in the way."""
+        if not self.isVisible():
+            self.showMinimized()  # only a window has a taskbar button to flash
+        QApplication.alert(self)  # until it's opened
+        if self.tray:
+            self.tray.showMessage(APP_NAME, "It's time for the overnight upload, so your queue is uploading now. Click to "
+                                  "open the app, where you can pause it.")
 
     def quit(self):
         if self.uploading:
@@ -1906,7 +1922,7 @@ def main():
         return
     if at_night:
         why = night.why_not(QSettings("NightUploader", "NightUploader"))
-        if why:  # don't pop up while someone is using the PC
+        if why:
             log.add(f"Overnight run skipped: {why}")
             return
     theme.apply(app)
@@ -1916,7 +1932,8 @@ def main():
     app.commitDataRequest.connect(window.windows_ending)
     if win.starts_with_windows(STARTUP):
         win.start_with_windows(STARTUP, True, night.SCRIPT, "--tray")  # in case the app's folder has moved
-    if not in_tray or not window.tray:
+    quiet = in_tray or at_night and night.already_on()  # don't pop up while someone is using the PC
+    if not quiet or not window.tray:
         window.show()
     if at_night:
         window.overnight.start()
